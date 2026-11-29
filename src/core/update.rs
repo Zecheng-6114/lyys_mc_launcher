@@ -163,7 +163,8 @@ fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
     use std::io::Read;
 
     let decoder = flate2::read::GzDecoder::new(archive);
-    let mut entries = tar::Archive::new(decoder).entries()?;
+    let mut tar = tar::Archive::new(decoder);
+    let mut entries = tar.entries()?;
     while let Some(entry) = entries.next() {
         let mut entry = entry?;
         let matched = {
