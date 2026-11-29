@@ -2,6 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -284,6 +285,73 @@ async fn download_bytes(
     Ok(data)
 }
 
+/// Modrinth 内容文件的缓存路径；缓存目录不可用时返回 `None`。
+///
+/// 版本 id 唯一标识文件内容，命中即可直接复用，重复安装不再消耗流量。
+fn content_cache_path(version_id: &str, filename: &str) -> Option<PathBuf> {
+    // 版本 id 来自外部接口，拒绝含路径分隔符的异常值
+    let id = Path::new(version_id).file_name()?.to_str()?;
+    Some(
+        config::cache_dir()
+            .ok()?
+            .join("content")
+            .join(id)
+            .join(sanitize_filename(filename)),
+    )
+}
+
+/// 文件是否已就位：大小已知按大小比较，接口未给出大小时只判断存在。
+fn content_is_cached(path: &Path, size: u64) -> bool {
+    if size == 0 {
+        return path.is_file();
+    }
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == size)
+}
+
+/// 取回内容文件写入 `target`：优先复用缓存目录，未命中时下载并回写缓存。
+async fn fetch_to_target(
+    client: &reqwest::Client,
+    file: &ModFile,
+    version_id: &str,
+    target: &Path,
+    progress: &mut (dyn FnMut(ContentProgress) + Send),
+) -> Result<(), ModrinthError> {
+    let cache = content_cache_path(version_id, &file.filename);
+    if let Some(path) = cache.as_deref().filter(|path| content_is_cached(path, file.size)) {
+        if !content_is_cached(target, file.size) {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(path, target)?;
+        }
+        progress(ContentProgress {
+            filename: file.filename.clone(),
+            downloaded: file.size,
+            total: file.size,
+        });
+        return Ok(());
+    }
+    let bytes = download_bytes(client, file, progress).await?;
+    if let Some(path) = &cache {
+        // 缓存用临时名加原子改名写入，避免并发任务读到半截文件
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("file");
+        let seq = CONTENT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!("{stem}.{}.{seq}.part", std::process::id()));
+        std::fs::write(&temp, &bytes)?;
+        let _ = std::fs::rename(&temp, path);
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(target, &bytes)?;
+    Ok(())
+}
+
+static CONTENT_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Install `project` together with its required dependencies into `mods_dir`.
 pub async fn install_with_dependencies(
     project: &str,
@@ -342,9 +410,15 @@ pub async fn install_with_dependencies(
             None => files.remove(0),
         };
 
-        let bytes = download_bytes(&client, &file, &mut *progress).await?;
         let filename = sanitize_filename(&file.filename);
-        std::fs::write(mods_dir.join(&filename), bytes)?;
+        fetch_to_target(
+            &client,
+            &file,
+            &version.id,
+            &mods_dir.join(&filename),
+            &mut *progress,
+        )
+        .await?;
 
         let required: Vec<(String, Option<String>)> = version
             .dependencies
@@ -394,9 +468,15 @@ pub async fn install_content(
         None if files.is_empty() => return Err(ModrinthError::NoFile(project.to_owned())),
         None => files.remove(0),
     };
-    let bytes = download_bytes(&client, &file, progress).await?;
     let filename = sanitize_filename(&file.filename);
-    std::fs::write(target_dir.join(&filename), bytes)?;
+    fetch_to_target(
+        &client,
+        &file,
+        &version.id,
+        &target_dir.join(&filename),
+        progress,
+    )
+    .await?;
     Ok(InstallOutcome {
         installed: vec![InstalledMod {
             project_id: project.to_owned(),
@@ -431,12 +511,7 @@ pub async fn download_primary_file(
         None if files.is_empty() => return Err(ModrinthError::NoFile(project.to_owned())),
         None => files.remove(0),
     };
-    let bytes = download_bytes(&client, &file, progress).await?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(dest, bytes)?;
-    Ok(())
+    fetch_to_target(&client, &file, &version.id, dest, progress).await
 }
 
 /// Latest compatible version of `project`, as `(version id, version number)`.

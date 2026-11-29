@@ -713,6 +713,19 @@ enum FetchError {
     Fatal(String),
 }
 
+/// 整合包文件的缓存路径，以内容 sha1 命名；无 sha1 的文件无法按内容识别，不缓存。
+///
+/// 缓存目录不可用时返回 `None`，调用方退回直接写入目标路径。
+fn pack_cache_path(file: &PackFile) -> Option<PathBuf> {
+    let sha1 = file.sha1.as_ref()?.trim().to_ascii_lowercase();
+    if sha1.is_empty() || !sha1.chars().all(|character| character.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = super::config::cache_dir().ok()?.join("modpacks");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(sha1))
+}
+
 async fn download_one(
     client: &reqwest::Client,
     file: &PackFile,
@@ -723,11 +736,33 @@ async fn download_one(
         tracker.skip(file.size.unwrap_or(0));
         return Ok(());
     }
+    // sha1 唯一标识内容，命中缓存直接复制到目标，重复安装不再消耗流量
+    let cache = pack_cache_path(file);
+    if let Some(path) = cache.as_deref().filter(|path| file_matches(path, file)) {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(path, dest)?;
+        tracker.skip(file.size.unwrap_or(0));
+        return Ok(());
+    }
+    let write_target = cache.clone().unwrap_or_else(|| dest.to_path_buf());
     let mut last_error = None;
     for url in &file.urls {
         for attempt in 1..=DOWNLOAD_ATTEMPTS {
-            match stream_to_file(client, url, file, dest, tracker).await {
+            let part = if cache.is_some() {
+                unique_part_path(&write_target)
+            } else {
+                part_path(&write_target)
+            };
+            match stream_to_file(client, url, file, &write_target, &part, tracker).await {
                 Ok(()) => {
+                    if let Some(path) = &cache {
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(path, dest)?;
+                    }
                     tracker.finish();
                     return Ok(());
                 }
@@ -747,12 +782,13 @@ async fn download_one(
     ))
 }
 
-/// 流式下载到 `.part` 文件，边写边算校验值，成功后原子改名。
+/// 流式下载到 `.part` 文件，边写边算校验值，成功后原子改名到 `dest`。
 async fn stream_to_file(
     client: &reqwest::Client,
     url: &str,
     file: &PackFile,
     dest: &Path,
+    part: &Path,
     tracker: &Tracker,
 ) -> Result<(), FetchError> {
     let mut response = client
@@ -781,16 +817,15 @@ async fn stream_to_file(
     }
 
     tracker.begin(&file.path);
-    let part = part_path(dest);
-    match write_stream(&mut response, &part, file, tracker).await {
+    match write_stream(&mut response, part, file, tracker).await {
         Ok(()) => {}
         Err(error) => {
-            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(part);
             return Err(error);
         }
     }
-    fs::rename(&part, dest).map_err(|error| {
-        let _ = fs::remove_file(&part);
+    fs::rename(part, dest).map_err(|error| {
+        let _ = fs::remove_file(part);
         FetchError::Fatal(format!("failed to move {} into place: {error}", file.path))
     })
 }
@@ -851,6 +886,16 @@ async fn write_stream(
 fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_os_string();
     name.push(".part");
+    PathBuf::from(name)
+}
+
+/// 并发任务可能同时写同一个缓存文件，临时名附加序号保证各自原子落位。
+static CACHE_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_part_path(dest: &Path) -> PathBuf {
+    let seq = CACHE_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.part", std::process::id()));
     PathBuf::from(name)
 }
 

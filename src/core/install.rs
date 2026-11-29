@@ -300,6 +300,88 @@ pub fn installed_versions(minecraft_dir: &Path) -> std::io::Result<Vec<String>> 
     Ok(versions)
 }
 
+/// 实例安装缓存目录，镜像 `.minecraft` 布局；libraries 与 assets 跨实例共享，
+/// 重复安装时直接复用缓存，不再消耗流量。
+fn instance_cache_dir() -> Result<PathBuf, mc_launcher_core::LauncherError> {
+    super::config::cache_dir()
+        .map(|dir| dir.join("minecraft"))
+        .map_err(|error| mc_launcher_core::LauncherError::Io {
+            source: io::Error::other(error.to_string()),
+        })
+}
+
+/// 记录下载计划的目标文件（相对缓存目录），安装成功后随发布阶段复制到目标目录。
+fn track_plan(plan: &DownloadPlan, base: &Path, files: &mut Vec<PathBuf>) {
+    for task in &plan.tasks {
+        if let Ok(relative) = task.destination.strip_prefix(base) {
+            files.push(relative.to_path_buf());
+        }
+    }
+}
+
+/// 把缓存目录里的安装成果复制到目标游戏目录。
+///
+/// 缓存文件缺失视为安装异常直接报错；目标已有同大小文件时跳过复制。
+fn publish(
+    cache: &Path,
+    target: &Path,
+    version_dirs: &[String],
+    files: &[PathBuf],
+) -> Result<(), mc_launcher_core::LauncherError> {
+    let io_error = |kind: io::ErrorKind, message: String| mc_launcher_core::LauncherError::Io {
+        source: io::Error::new(kind, message),
+    };
+    let mut relative_paths: HashSet<PathBuf> = files.iter().cloned().collect();
+    for id in version_dirs {
+        let dir = cache.join("versions").join(id);
+        if !dir.is_dir() {
+            return Err(io_error(
+                io::ErrorKind::NotFound,
+                format!("install cache missing version directory: {}", dir.display()),
+            ));
+        }
+        collect_dir_files(&dir, cache, &mut relative_paths);
+    }
+    for relative in &relative_paths {
+        let src = cache.join(relative);
+        let dst = target.join(relative);
+        if src == dst {
+            continue;
+        }
+        // 先取缓存文件的路径锁，另一任务仍在写该文件时等待其完成。
+        let _src_guard = path_lock(&src);
+        let metadata = std::fs::metadata(&src)
+            .map_err(|error| io_error(error.kind(), format!("failed to read {}: {error}", src.display())))?;
+        let _dst_guard = path_lock(&dst);
+        if std::fs::metadata(&dst).is_ok_and(|existing| existing.len() == metadata.len()) {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// 递归收集目录下全部文件的相对路径（相对 `base`）。
+fn collect_dir_files(dir: &Path, base: &Path, out: &mut HashSet<PathBuf>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(relative) = path.strip_prefix(base) {
+                out.insert(relative.to_path_buf());
+            }
+        }
+    }
+}
+
 /// 安装过程中给调用方的精简进度。
 #[derive(Clone, Debug)]
 pub struct InstallProgress {
@@ -488,6 +570,10 @@ fn install_with_installer(
     reporter: &mut dyn FnMut(InstallProgress),
 ) -> Result<InstallResult, mc_launcher_core::LauncherError> {
     ensure_java_available(java_executable)?;
+    let cache = instance_cache_dir()?;
+    std::fs::create_dir_all(&cache)?;
+    // 安装器要求目标目录里有启动器档案文件，缓存与目标目录都需保证存在。
+    ensure_launcher_profiles(&cache);
     ensure_launcher_profiles(minecraft_dir);
     let mut downloaded = 0_u64;
     let mut skipped = 0_u64;
@@ -509,12 +595,16 @@ fn install_with_installer(
         });
     };
 
-    let launcher = Launcher::new(minecraft_dir);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut version_dirs: Vec<String> = Vec::new();
+    let launcher = Launcher::new(&cache);
     install_vanilla(
-        minecraft_dir,
+        &cache,
         minecraft_version,
         mirror,
         &mut reporter_bridge,
+        &mut files,
+        &mut version_dirs,
     )?;
 
     let (kind, loader_version) = match &loader {
@@ -542,7 +632,8 @@ fn install_with_installer(
         },
         mirror,
     );
-    let installer_path = minecraft_dir
+    // 安装器 jar 属于工具而非实例文件，留在缓存目录，不随实例发布。
+    let installer_path = cache
         .join("versions")
         .join(".installers")
         .join(format!("{loader_name}-{loader_version}-installer.jar"));
@@ -571,7 +662,7 @@ fn install_with_installer(
             loader: kind,
             java_executable: java_executable.to_path_buf(),
             installer_path: installer_path.clone(),
-            minecraft_dir: minecraft_dir.to_path_buf(),
+            minecraft_dir: cache.to_path_buf(),
         });
         archive_installer_log(&installer_path);
         result
@@ -579,10 +670,12 @@ fn install_with_installer(
     result?;
 
     {
-        let _guard = path_lock(&minecraft_dir.join("versions").join(&version_id));
+        let _guard = path_lock(&cache.join("versions").join(&version_id));
+        version_dirs.push(version_id.clone());
         let merged = launcher.load_version(&version_id)?;
-        install_version_files(&merged, minecraft_dir, mirror, &mut reporter_bridge)?;
+        install_version_files(&merged, &cache, mirror, &mut reporter_bridge, &mut files)?;
     }
+    publish(&cache, minecraft_dir, &version_dirs, &files)?;
     Ok(InstallResult { version_id })
 }
 
@@ -710,35 +803,78 @@ fn run_install<F>(
 where
     F: FnMut(ProgressEvent),
 {
-    match loader {
+    // 全部先装进缓存目录，成功后再复制到目标目录，缓存可跨实例复用。
+    let cache = instance_cache_dir()?;
+    std::fs::create_dir_all(&cache)?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut version_dirs: Vec<String> = Vec::new();
+    let result = match loader {
         Some(loader @ (LoaderSpec::Fabric { .. } | LoaderSpec::Quilt { .. })) => {
-            install_vanilla(minecraft_dir, version_id, mirror, &mut on_event)?;
-            install_native_loader(minecraft_dir, version_id, &loader, mirror, &mut on_event)
+            install_vanilla(
+                &cache,
+                version_id,
+                mirror,
+                &mut on_event,
+                &mut files,
+                &mut version_dirs,
+            )?;
+            install_native_loader(
+                &cache,
+                version_id,
+                &loader,
+                mirror,
+                &mut on_event,
+                &mut files,
+                &mut version_dirs,
+            )
         }
         Some(_) => unreachable!("installer-based loaders are handled by install_with_installer"),
         None => {
-            install_vanilla(minecraft_dir, version_id, mirror, &mut on_event)?;
+            install_vanilla(
+                &cache,
+                version_id,
+                mirror,
+                &mut on_event,
+                &mut files,
+                &mut version_dirs,
+            )?;
             Ok(InstallResult {
                 version_id: version_id.to_owned(),
             })
         }
-    }
+    }?;
+    publish(&cache, minecraft_dir, &version_dirs, &files)?;
+    Ok(result)
 }
 
 fn install_vanilla<F>(
-    minecraft_dir: &Path,
+    base: &Path,
     version_id: &str,
     mirror: &str,
     reporter: &mut F,
+    files: &mut Vec<PathBuf>,
+    version_dirs: &mut Vec<String>,
 ) -> Result<(), mc_launcher_core::LauncherError>
 where
     F: FnMut(ProgressEvent),
 {
     // 同一版本可能被两个任务同时安装，整个阶段按版本目录串行。
-    let _guard = path_lock(&minecraft_dir.join("versions").join(version_id));
-    let version = fetch_version_json(version_id, mirror)?;
-    write_version_json(minecraft_dir, &version)?;
-    install_version_files(&version, minecraft_dir, mirror, reporter)
+    let _guard = path_lock(&base.join("versions").join(version_id));
+    // 缓存目录已有该版本的版本 JSON 时直接复用，跳过清单与版本信息的网络请求。
+    let cached_json = version_json_path(base, version_id);
+    let version = match std::fs::read(&cached_json)
+        .ok()
+        .and_then(|text| serde_json::from_slice::<VersionJson>(&text).ok())
+    {
+        Some(version) => version,
+        None => {
+            let version = fetch_version_json(version_id, mirror)?;
+            write_version_json(base, &version)?;
+            version
+        }
+    };
+    version_dirs.push(version_id.to_owned());
+    install_version_files(&version, base, mirror, reporter, files)
 }
 
 fn fetch_version_json(
@@ -758,11 +894,13 @@ fn fetch_version_json(
 }
 
 fn install_native_loader<F>(
-    minecraft_dir: &Path,
+    base: &Path,
     minecraft_version: &str,
     loader: &LoaderSpec,
     mirror: &str,
     reporter: &mut F,
+    files: &mut Vec<PathBuf>,
+    version_dirs: &mut Vec<String>,
 ) -> Result<InstallResult, mc_launcher_core::LauncherError>
 where
     F: FnMut(ProgressEvent),
@@ -812,18 +950,20 @@ where
                 context: profile_name.to_owned(),
                 field: "id".to_owned(),
             })?;
-    let _guard = path_lock(&minecraft_dir.join("versions").join(&version_id));
-    write_loader_profile(minecraft_dir, &profile)?;
-    let merged = Launcher::new(minecraft_dir).load_version(&version_id)?;
-    install_version_files(&merged, minecraft_dir, mirror, reporter)?;
+    let _guard = path_lock(&base.join("versions").join(&version_id));
+    write_loader_profile(base, &profile)?;
+    version_dirs.push(version_id.clone());
+    let merged = Launcher::new(base).load_version(&version_id)?;
+    install_version_files(&merged, base, mirror, reporter, files)?;
     Ok(InstallResult { version_id })
 }
 
 fn install_version_files<F>(
     version: &VersionJson,
-    minecraft_dir: &Path,
+    base: &Path,
     mirror: &str,
     reporter: &mut F,
+    files: &mut Vec<PathBuf>,
 ) -> Result<(), mc_launcher_core::LauncherError>
 where
     F: FnMut(ProgressEvent),
@@ -842,24 +982,27 @@ where
 
     let plan = plan_vanilla_downloads_for_platform(
         version,
-        minecraft_dir,
+        base,
         platform,
         CompatibilityPolicy::Disabled,
     )?;
+    track_plan(&plan, base, files);
     execute_plan_locked(&mirrored_plan(plan, mirror), reporter)?;
 
     let index_plan = DownloadPlan {
-        tasks: plan_asset_index_download(version, minecraft_dir)?,
+        tasks: plan_asset_index_download(version, base)?,
     };
+    track_plan(&index_plan, base, files);
     execute_plan_locked(&mirrored_plan(index_plan, mirror), reporter)?;
 
     if let Some(asset_index) = &version.asset_index {
         let index: AssetIndexJson =
-            serde_json::from_slice(&std::fs::read(asset_index_path(minecraft_dir, &asset_index.id))?)?;
-        let object_plan = plan_asset_object_downloads_from_index(&index, minecraft_dir);
+            serde_json::from_slice(&std::fs::read(asset_index_path(base, &asset_index.id))?)?;
+        let object_plan = plan_asset_object_downloads_from_index(&index, base);
+        track_plan(&object_plan, base, files);
         execute_plan_locked(&mirrored_plan(object_plan, mirror), reporter)?;
     }
 
-    extract_natives_for_platform(&version.libraries, minecraft_dir, version_id, platform)?;
+    extract_natives_for_platform(&version.libraries, base, version_id, platform)?;
     Ok(())
 }
