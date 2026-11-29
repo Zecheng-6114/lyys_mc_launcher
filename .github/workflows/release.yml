@@ -56,12 +56,15 @@ jobs:
       - name: Build
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          cargo build --release --locked
+          $target = "x86_64-pc-windows-msvc"
+          cargo build --release --locked --target $target
           New-Item -ItemType Directory -Force -Path staging | Out-Null
-          Copy-Item target/release/lyys_mc_launcher.exe "staging/lyys_mc_launcher-${{ matrix.artifact }}.exe"
-          cargo build --release --locked --no-default-features
-          Copy-Item target/release/lyys_mc_launcher.exe staging/lyys_mc_launcher-no-update.exe
+          Copy-Item "target/$target/release/lyys_mc_launcher.exe" "staging/lyys_mc_launcher-${{ matrix.artifact }}.exe"
+          cargo build --release --locked --target $target --no-default-features
+          Copy-Item "target/$target/release/lyys_mc_launcher.exe" staging/lyys_mc_launcher-no-update.exe
 
       - name: Read version
         id: version

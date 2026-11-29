@@ -1,6 +1,6 @@
 [package]
 name = "lyys_mc_launcher"
-version = "0.0.2-alpha"
+version = "0.0.3-alpha"
 edition = "2024"
 # rfd 0.18 要求 1.92，低于此版本的 Rust 无法构建
 rust-version = "1.92"

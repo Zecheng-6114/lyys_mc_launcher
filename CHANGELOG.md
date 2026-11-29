@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.3-alpha] - 2026-11-29
+
+### Fixed
+
+- Windows 构建改为静态链接 MSVC 运行库，发布包不再依赖系统的 `VCRUNTIME140.dll`，未安装 Visual C++ 运行库的电脑不会再在启动时直接退出。
+
 ## [0.0.2-alpha] - 2026-11-29
 
 ### Added
