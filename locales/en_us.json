@@ -62,6 +62,7 @@
   "cli.error.project_not_found": "project not found on Modrinth: {project}",
   "cli.error.task_failed": "install task failed: {error}",
   "cli.error.unknown_loader": "unknown loader {loader}, expected fabric, quilt, forge or neoforge",
+  "cli.error.update": "update failed: {error}",
   "cli.error.version_not_installed": "no installed instance named {version}; install it first",
   "cli.install.installed_detail": "installed {name} ({version})",
   "cli.java.known": "known Java:",
@@ -82,6 +83,10 @@
   "cli.search.hit": "{title}  ·  {downloads} downloads",
   "cli.search.none": "no content found",
   "cli.search.results": "{total} results, showing {shown}",
+  "cli.update.available": "new version available: {version} (current {current})",
+  "cli.update.downloading": "downloading version {version}…",
+  "cli.update.latest": "already on the latest version {version}",
+  "cli.update.updated": "updated to {version}; restart the launcher to use it",
 
   "common.any": "Any",
   "common.any_lower": "any",
@@ -256,5 +261,16 @@
   "settings.minecraft_dirs": "Minecraft directories",
   "settings.minecraft_dirs_hint": "Instance overrides are stored per directory, so identically named versions do not share settings",
   "settings.save": "Save configuration",
-  "settings.stored_in": "stored in {path}"
+  "settings.stored_in": "stored in {path}",
+  "settings.update": "Launcher update",
+  "settings.update.apply": "Download and install",
+  "settings.update.available": "new version {version} available",
+  "settings.update.check": "Check for updates",
+  "settings.update.checking": "checking…",
+  "settings.update.current": "current version: {version}",
+  "settings.update.failed": "update failed: {error}",
+  "settings.update.installed": "updated to {version}; restart to use it",
+  "settings.update.installing": "downloading…",
+  "settings.update.restart": "Restart now",
+  "settings.update.uptodate": "already on the latest version"
 }

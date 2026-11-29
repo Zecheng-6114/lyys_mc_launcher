@@ -15,6 +15,8 @@ use crate::core::logging;
 use crate::core::launch::{self, LaunchAccount, LaunchError, LaunchRequest};
 use crate::core::modpack::{self, InstallOptions, PackProgress};
 use crate::core::modrinth::{self, ModrinthError, ModSearchRequest};
+#[cfg(feature = "self-update")]
+use crate::core::update;
 use crate::gui;
 
 #[derive(Debug, Error)]
@@ -35,6 +37,9 @@ pub enum CliError {
     Task(String),
     #[error("unknown loader {0}, expected fabric, quilt, forge or neoforge")]
     UnknownLoader(String),
+    #[cfg(feature = "self-update")]
+    #[error(transparent)]
+    Update(#[from] update::UpdateError),
     /// `detail` is the English text written to file logs; `key` and `args`
     /// render the translated terminal message separately.
     #[error("{detail}")]
@@ -72,6 +77,8 @@ impl CliError {
             Self::Game(_) => "game_exit",
             Self::Task(_) => "install_task",
             Self::UnknownLoader(_) => "unknown_loader",
+            #[cfg(feature = "self-update")]
+            Self::Update(_) => "update",
             Self::Usage { .. } => "usage",
             Self::Gui(_) => "gui",
         }
@@ -107,6 +114,11 @@ impl CliError {
             Self::Task(detail) => tf("cli.error.task_failed", &[("error", detail.as_str())]),
             Self::UnknownLoader(loader) => {
                 tf("cli.error.unknown_loader", &[("loader", loader.as_str())])
+            }
+            #[cfg(feature = "self-update")]
+            Self::Update(error) => {
+                let detail = error.to_string();
+                tf("cli.error.update", &[("error", detail.as_str())])
             }
             Self::Gui(detail) => tf("cli.error.gui_failed", &[("error", detail.as_str())]),
             Self::Usage { key, args, .. } => {
@@ -147,6 +159,9 @@ enum Command {
     Modpack(ModpackArgs),
     /// Show or change launcher configuration.
     Config(ConfigArgs),
+    /// Check for a launcher update and install it.
+    #[cfg(feature = "self-update")]
+    Update(UpdateArgs),
     /// Start the graphical interface (default when no command is given).
     Gui,
 }
@@ -364,6 +379,14 @@ struct ModpackInstallArgs {
     with_optional: bool,
 }
 
+#[derive(Args)]
+#[cfg(feature = "self-update")]
+struct UpdateArgs {
+    /// Only report whether a newer version exists.
+    #[arg(long)]
+    check: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum ContentType {
     Mod,
@@ -409,6 +432,8 @@ pub async fn run() -> Result<(), CliError> {
         Some(Command::Download(args)) => run_download(args).await,
         Some(Command::Modpack(args)) => run_modpack(args).await,
         Some(Command::Config(args)) => run_config(args.action),
+        #[cfg(feature = "self-update")]
+        Some(Command::Update(args)) => run_update(args).await,
         Some(Command::Gui) | None => gui::run().map_err(CliError::Gui),
     };
     match &result {
@@ -429,6 +454,8 @@ fn command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Download(_)) => "download",
         Some(Command::Modpack(_)) => "modpack",
         Some(Command::Config(_)) => "config",
+        #[cfg(feature = "self-update")]
+        Some(Command::Update(_)) => "update",
         Some(Command::Gui) | None => "gui",
     }
 }
@@ -972,6 +999,39 @@ async fn run_modpack_install(args: ModpackInstallArgs) -> Result<(), CliError> {
     }
     let game_dir = report.game_dir.display().to_string();
     println!("{}", tf("common.saved_to", &[("path", game_dir.as_str())]));
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+async fn run_update(args: UpdateArgs) -> Result<(), CliError> {
+    let current = env!("CARGO_PKG_VERSION");
+    let Some(release) = update::check().await? else {
+        println!("{}", tf("cli.update.latest", &[("version", current)]));
+        return Ok(());
+    };
+    if args.check {
+        println!(
+            "{}",
+            tf(
+                "cli.update.available",
+                &[("current", current), ("version", release.version.as_str())],
+            )
+        );
+        return Ok(());
+    }
+    println!(
+        "{}",
+        tf("cli.update.downloading", &[("version", release.version.as_str())])
+    );
+    update::install(&release).await?;
+    logging::info(&format!(
+        "updated launcher from {current} to {}",
+        release.version
+    ));
+    println!(
+        "{}",
+        tf("cli.update.updated", &[("version", release.version.as_str())])
+    );
     Ok(())
 }
 

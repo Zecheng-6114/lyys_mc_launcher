@@ -5,6 +5,11 @@ edition = "2024"
 # rfd 0.18 要求 1.92，低于此版本的 Rust 无法构建
 rust-version = "1.92"
 
+[features]
+# 包管理器分发时用 `--no-default-features` 关闭自更新，更新交给包管理器处理
+default = ["self-update"]
+self-update = ["dep:flate2", "dep:tar"]
+
 [dependencies]
 clap = { version = "4.6.9", features = ["derive"] }
 eframe = "0.37.0"
@@ -24,3 +29,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 # 整合包解析只需要解压 deflate/store，关掉 bzip2/zstd/aes 等默认特性
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+
+# 自更新解压 Linux 的 tar.gz；只要纯 Rust 后端，避免引入 C 依赖
+[target.'cfg(unix)'.dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
+tar = { version = "0.4", optional = true }

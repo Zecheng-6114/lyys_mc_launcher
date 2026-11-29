@@ -62,6 +62,7 @@
   "cli.error.project_not_found": "Modrinth でプロジェクトが見つかりません: {project}",
   "cli.error.task_failed": "インストールタスクが失敗しました: {error}",
   "cli.error.unknown_loader": "不明なローダー {loader}。fabric、quilt、forge、neoforge のいずれかを指定してください",
+  "cli.error.update": "更新に失敗しました: {error}",
   "cli.error.version_not_installed": "{version} という名前のインストール済みインスタンスがありません。先にインストールしてください",
   "cli.install.installed_detail": "{name} をインストールしました（{version}）",
   "cli.java.known": "記録済みの Java:",
@@ -82,6 +83,10 @@
   "cli.search.hit": "{title}  ·  ダウンロード {downloads} 回",
   "cli.search.none": "コンテンツが見つかりません",
   "cli.search.results": "全 {total} 件中 {shown} 件を表示",
+  "cli.update.available": "新しいバージョン {version} が利用可能です（現在 {current}）",
+  "cli.update.downloading": "バージョン {version} をダウンロード中…",
+  "cli.update.latest": "既に最新バージョン {version} です",
+  "cli.update.updated": "{version} に更新しました。ランチャーを再起動すると有効になります",
 
   "common.any": "すべて",
   "common.any_lower": "すべて",
@@ -256,5 +261,16 @@
   "settings.minecraft_dirs": "Minecraft ディレクトリ",
   "settings.minecraft_dirs_hint": "インスタンスの上書き設定はディレクトリごとに保存され、同名バージョンでも共有されません",
   "settings.save": "設定を保存",
-  "settings.stored_in": "保存先: {path}"
+  "settings.stored_in": "保存先: {path}",
+  "settings.update": "ランチャーの更新",
+  "settings.update.apply": "ダウンロードしてインストール",
+  "settings.update.available": "新しいバージョン {version} が利用可能",
+  "settings.update.check": "更新を確認",
+  "settings.update.checking": "確認中…",
+  "settings.update.current": "現在のバージョン: {version}",
+  "settings.update.failed": "更新に失敗しました: {error}",
+  "settings.update.installed": "{version} に更新しました。再起動すると有効になります",
+  "settings.update.installing": "ダウンロード中…",
+  "settings.update.restart": "今すぐ再起動",
+  "settings.update.uptodate": "既に最新バージョンです"
 }

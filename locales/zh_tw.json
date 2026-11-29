@@ -62,6 +62,7 @@
   "cli.error.project_not_found": "Modrinth 上找不到該專案：{project}",
   "cli.error.task_failed": "安裝任務失敗：{error}",
   "cli.error.unknown_loader": "未知的載入器 {loader}，應為 fabric、quilt、forge 或 neoforge",
+  "cli.error.update": "更新失敗：{error}",
   "cli.error.version_not_installed": "沒有名為 {version} 的已安裝實例，請先安裝",
   "cli.install.installed_detail": "已安裝 {name}（{version}）",
   "cli.java.known": "已記錄的 Java：",
@@ -82,6 +83,10 @@
   "cli.search.hit": "{title}  ·  {downloads} 次下載",
   "cli.search.none": "找不到內容",
   "cli.search.results": "共 {total} 個結果，顯示 {shown} 個",
+  "cli.update.available": "發現新版本：{version}（目前 {current}）",
+  "cli.update.downloading": "正在下載版本 {version}…",
+  "cli.update.latest": "已是最新版本 {version}",
+  "cli.update.updated": "已更新到 {version}，重啟啟動器後生效",
 
   "common.any": "任意",
   "common.any_lower": "任意",
@@ -256,5 +261,16 @@
   "settings.minecraft_dirs": "Minecraft 目錄",
   "settings.minecraft_dirs_hint": "每個目錄單獨儲存實例覆寫，同名版本在不同目錄下互不影響",
   "settings.save": "儲存設定",
-  "settings.stored_in": "儲存於 {path}"
+  "settings.stored_in": "儲存於 {path}",
+  "settings.update": "啟動器更新",
+  "settings.update.apply": "下載並安裝",
+  "settings.update.available": "發現新版本 {version}",
+  "settings.update.check": "檢查更新",
+  "settings.update.checking": "正在檢查…",
+  "settings.update.current": "目前版本：{version}",
+  "settings.update.failed": "更新失敗：{error}",
+  "settings.update.installed": "已更新到 {version}，重啟後生效",
+  "settings.update.installing": "正在下載…",
+  "settings.update.restart": "立即重啟",
+  "settings.update.uptodate": "已是最新版本"
 }

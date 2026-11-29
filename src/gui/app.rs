@@ -19,6 +19,8 @@ use crate::core::modpack;
 use crate::core::modrinth::{InstallOutcome, ModSearchHit, ModSearchResult, ProjectType};
 use crate::core::region::Region;
 use crate::core::tasks::{TaskEvent, TaskManager};
+#[cfg(feature = "self-update")]
+use crate::core::update::{self, Release};
 
 use super::background::contour::paint_contour_background;
 
@@ -75,6 +77,25 @@ pub(crate) enum Message {
         name: String,
         result: Result<(), AuthError>,
     },
+    /// 自更新检查结果；`Some(release)` 表示发现了可用的新版本。
+    #[cfg(feature = "self-update")]
+    UpdateChecked(Result<Option<Release>, String>),
+    /// 自更新下载安装结果；`Ok` 携带新版本号。
+    #[cfg(feature = "self-update")]
+    UpdateInstalled(Result<String, String>),
+}
+
+/// 设置页自更新区块的状态。
+#[cfg(feature = "self-update")]
+#[derive(PartialEq)]
+pub(crate) enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Installing,
+    Installed(String),
+    Failed(String),
 }
 
 /// 文件夹选择框的用途，决定结果写回哪里。
@@ -298,6 +319,8 @@ pub(crate) struct App {
     pub(crate) modpack_error: Option<String>,
     pub(crate) logging_in: bool,
     pub(crate) log: Vec<String>,
+    #[cfg(feature = "self-update")]
+    pub(crate) update_state: UpdateState,
 }
 
 impl App {
@@ -398,6 +421,8 @@ impl App {
             modpack_error: None,
             logging_in: false,
             log: Vec::new(),
+            #[cfg(feature = "self-update")]
+            update_state: UpdateState::Idle,
         };
         // 先用上次缓存的版本列表，避免每次启动都要等网络
         if let Some(versions) = install::cached_versions() {
@@ -448,6 +473,56 @@ impl App {
             let _ = tx.send(Message::Region(region));
             ctx.request_repaint();
         });
+    }
+
+    /// 在后台请求 GitHub 发布列表，判断是否有新版本。
+    #[cfg(feature = "self-update")]
+    pub(crate) fn check_update(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.handle.spawn(async move {
+            let result = update::check().await.map_err(|error| error.to_string());
+            let _ = tx.send(Message::UpdateChecked(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 下载并替换当前可执行文件。
+    #[cfg(feature = "self-update")]
+    pub(crate) fn install_update(&mut self, ctx: &egui::Context) {
+        let UpdateState::Available(release) = &self.update_state else {
+            return;
+        };
+        let release = release.clone();
+        self.update_state = UpdateState::Installing;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.handle.spawn(async move {
+            let result = match update::install(&release).await {
+                Ok(()) => Ok(release.version),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = tx.send(Message::UpdateInstalled(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 用更新后的二进制重新启动启动器并退出当前进程。
+    #[cfg(feature = "self-update")]
+    pub(crate) fn restart_for_update(&mut self, ctx: &egui::Context) {
+        match std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).spawn().map(|_| ()))
+        {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(error) => self.update_state = UpdateState::Failed(error.to_string()),
+        }
     }
 
     /// 当前活动的 Minecraft 目录；配置异常时退回默认目录。
@@ -921,6 +996,30 @@ impl eframe::App for App {
                             ));
                         }
                     }
+                }
+                #[cfg(feature = "self-update")]
+                Message::UpdateChecked(result) => {
+                    self.update_state = match result {
+                        Ok(Some(release)) => UpdateState::Available(release),
+                        Ok(None) => UpdateState::UpToDate,
+                        Err(error) => {
+                            logging::error("update", &error);
+                            UpdateState::Failed(error)
+                        }
+                    };
+                }
+                #[cfg(feature = "self-update")]
+                Message::UpdateInstalled(result) => {
+                    self.update_state = match result {
+                        Ok(version) => {
+                            logging::info(&format!("updated launcher to {version}"));
+                            UpdateState::Installed(version)
+                        }
+                        Err(error) => {
+                            logging::error("update", &error);
+                            UpdateState::Failed(error)
+                        }
+                    };
                 }
                 Message::Versions(result) => {
                     self.versions_loading = false;

@@ -44,7 +44,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          mkdir -p staging
+          cp target/release/lyys_mc_launcher "staging/lyys_mc_launcher-${{ matrix.artifact }}"
+          cargo build --release --locked --no-default-features
+          cp target/release/lyys_mc_launcher staging/lyys_mc_launcher-no-update
+
+      - name: Build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target/release/lyys_mc_launcher.exe "staging/lyys_mc_launcher-${{ matrix.artifact }}.exe"
+          cargo build --release --locked --no-default-features
+          Copy-Item target/release/lyys_mc_launcher.exe staging/lyys_mc_launcher-no-update.exe
 
       - name: Read version
         id: version
@@ -58,13 +75,18 @@ jobs:
         run: |
           set -euo pipefail
           name="LYYS-MC-Launcher-${VERSION}-linux-x86_64"
-          mkdir -p "dist/${name}"
-          cp target/release/lyys_mc_launcher "dist/${name}/"
+          bin="lyys_mc_launcher-linux-x86_64"
+          mkdir -p "dist/${name}" "dist/${name}-no-update"
+          cp "staging/${bin}" "dist/${name}/lyys_mc_launcher"
+          cp staging/lyys_mc_launcher-no-update "dist/${name}-no-update/lyys_mc_launcher"
           cp LICENSE README.md "dist/${name}/"
+          cp LICENSE README.md "dist/${name}-no-update/"
           cd dist
           tar -czf "${name}.tar.gz" "${name}"
+          tar -czf "${name}-no-update.tar.gz" "${name}-no-update"
           sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
-          cat "${name}.tar.gz.sha256"
+          sha256sum "${name}-no-update.tar.gz" > "${name}-no-update.tar.gz.sha256"
+          cat *.sha256
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -73,13 +95,20 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $name = "LYYS-MC-Launcher-$env:VERSION-windows-x86_64"
+          $bin = "lyys_mc_launcher-windows-x86_64.exe"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item target/release/lyys_mc_launcher.exe "dist/$name/"
+          New-Item -ItemType Directory -Force -Path "dist/$name-no-update" | Out-Null
+          Copy-Item "staging/$bin" "dist/$name/lyys_mc_launcher.exe"
+          Copy-Item staging/lyys_mc_launcher-no-update.exe "dist/$name-no-update/lyys_mc_launcher.exe"
           Copy-Item LICENSE, README.md "dist/$name/"
+          Copy-Item LICENSE, README.md "dist/$name-no-update/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Set-Content -Encoding ascii "dist/$name.zip.sha256"
-          Get-Content "dist/$name.zip.sha256"
+          Compress-Archive -Path "dist/$name-no-update" -DestinationPath "dist/$name-no-update.zip"
+          foreach ($file in @("$name.zip", "$name-no-update.zip")) {
+            $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $file" | Set-Content -Encoding ascii "dist/$file.sha256"
+            Get-Content "dist/$file.sha256"
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

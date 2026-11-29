@@ -2,7 +2,18 @@ use eframe::egui;
 
 use crate::core::config::{self, InstanceConfig};
 use crate::core::i18n::{self, Language, t, tf};
+#[cfg(feature = "self-update")]
+use crate::gui::app::UpdateState;
 use crate::gui::app::{App, DirPickTarget};
+
+/// 自更新区块中按钮触发的动作，先收集再执行以避免借用冲突。
+#[cfg(feature = "self-update")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateAction {
+    Check,
+    Apply,
+    Restart,
+}
 
 impl App {
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -39,6 +50,11 @@ impl App {
                 self.settings_dirs_group(ui);
                 ui.add_space(10.0);
                 self.settings_instances_group(ui);
+                #[cfg(feature = "self-update")]
+                {
+                    ui.add_space(10.0);
+                    self.settings_update_group(ui);
+                }
                 ui.add_space(10.0);
                 if ui.button(t("settings.save")).clicked() {
                     self.save_config();
@@ -371,5 +387,72 @@ impl App {
         if changed {
             self.save_config();
         }
+    }
+
+    /// 自更新区块：检查新版本、下载安装与重启。
+    #[cfg(feature = "self-update")]
+    fn settings_update_group(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.label(egui::RichText::new(t("settings.update")).strong());
+            let current = env!("CARGO_PKG_VERSION").to_owned();
+            ui.label(tf("settings.update.current", &[("version", current.as_str())]));
+            let busy = matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Installing
+            );
+            let mut action: Option<UpdateAction> = None;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new(t("settings.update.check")))
+                    .clicked()
+                {
+                    action = Some(UpdateAction::Check);
+                }
+                match &self.update_state {
+                    UpdateState::Idle => {}
+                    UpdateState::Checking => {
+                        ui.spinner();
+                        ui.label(t("settings.update.checking"));
+                    }
+                    UpdateState::UpToDate => {
+                        ui.label(t("settings.update.uptodate"));
+                    }
+                    UpdateState::Available(release) => {
+                        ui.label(tf(
+                            "settings.update.available",
+                            &[("version", release.version.as_str())],
+                        ));
+                        if ui.button(t("settings.update.apply")).clicked() {
+                            action = Some(UpdateAction::Apply);
+                        }
+                    }
+                    UpdateState::Installing => {
+                        ui.spinner();
+                        ui.label(t("settings.update.installing"));
+                    }
+                    UpdateState::Installed(version) => {
+                        ui.label(tf(
+                            "settings.update.installed",
+                            &[("version", version.as_str())],
+                        ));
+                        if ui.button(t("settings.update.restart")).clicked() {
+                            action = Some(UpdateAction::Restart);
+                        }
+                    }
+                    UpdateState::Failed(error) => {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            tf("settings.update.failed", &[("error", error.as_str())]),
+                        );
+                    }
+                }
+            });
+            match action {
+                Some(UpdateAction::Check) => self.check_update(ui.ctx()),
+                Some(UpdateAction::Apply) => self.install_update(ui.ctx()),
+                Some(UpdateAction::Restart) => self.restart_for_update(ui.ctx()),
+                None => {}
+            }
+        });
     }
 }
