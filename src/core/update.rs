@@ -22,6 +22,7 @@ pub enum UpdateError {
     Io(#[from] std::io::Error),
     #[error("the release API returned an unexpected response")]
     Api,
+    #[cfg(not(target_os = "linux"))]
     #[error("failed to unpack the release archive: {0}")]
     Pack(String),
     #[error("the release archive does not contain the launcher binary")]
