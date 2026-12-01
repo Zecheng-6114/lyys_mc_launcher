@@ -15,6 +15,7 @@ use crate::core::logging;
 use crate::core::launch::{self, LaunchAccount, LaunchError, LaunchRequest};
 use crate::core::modpack::{self, InstallOptions, PackProgress};
 use crate::core::modrinth::{self, ModrinthError, ModSearchRequest};
+use crate::core::server::{self, ServerDef, ServerError, ServerLoader};
 #[cfg(feature = "self-update")]
 use crate::core::update;
 use crate::gui;
@@ -37,6 +38,10 @@ pub enum CliError {
     Task(String),
     #[error("unknown loader {0}, expected fabric, quilt, forge or neoforge")]
     UnknownLoader(String),
+    #[error("unknown server loader {0}, expected vanilla, fabric, quilt, forge or neoforge")]
+    UnknownServerLoader(String),
+    #[error(transparent)]
+    Server(#[from] ServerError),
     #[cfg(feature = "self-update")]
     #[error(transparent)]
     Update(#[from] update::UpdateError),
@@ -76,6 +81,8 @@ impl CliError {
             Self::Core(_) => "core",
             Self::Game(_) => "game_exit",
             Self::Task(_) => "install_task",
+            Self::Server(_) => "server",
+            Self::UnknownServerLoader(_) => "unknown_loader",
             Self::UnknownLoader(_) => "unknown_loader",
             #[cfg(feature = "self-update")]
             Self::Update(_) => "update",
@@ -112,6 +119,13 @@ impl CliError {
                 tf("cli.error.game_exit", &[("status", status.as_str())])
             }
             Self::Task(detail) => tf("cli.error.task_failed", &[("error", detail.as_str())]),
+            Self::Server(error) => {
+                let detail = error.to_string();
+                tf("cli.error.server", &[("error", detail.as_str())])
+            }
+            Self::UnknownServerLoader(loader) => {
+                tf("cli.error.unknown_server_loader", &[("loader", loader.as_str())])
+            }
             Self::UnknownLoader(loader) => {
                 tf("cli.error.unknown_loader", &[("loader", loader.as_str())])
             }
@@ -157,6 +171,8 @@ enum Command {
     Download(DownloadArgs),
     /// Inspect or install a local modpack archive.
     Modpack(ModpackArgs),
+    /// Install and manage Minecraft servers.
+    Server(ServerArgs),
     /// Show or change launcher configuration.
     Config(ConfigArgs),
     /// Check for a launcher update and install it.
@@ -380,6 +396,60 @@ struct ModpackInstallArgs {
 }
 
 #[derive(Args)]
+struct ServerArgs {
+    #[command(subcommand)]
+    action: ServerAction,
+}
+
+#[derive(Subcommand)]
+enum ServerAction {
+    /// Install a server for a Minecraft version.
+    Install(ServerInstallArgs),
+    /// List saved servers.
+    List,
+    /// Remove a saved server record (files are kept).
+    Remove {
+        /// Server name or directory.
+        server: String,
+    },
+    /// Start a server and attach to its console; type `stop` to shut it down.
+    Start {
+        /// Server name or directory.
+        server: String,
+    },
+}
+
+#[derive(Args)]
+struct ServerInstallArgs {
+    /// Minecraft version, e.g. 1.20.1.
+    version: String,
+    /// Server loader: vanilla, fabric, quilt, forge or neoforge.
+    #[arg(long, default_value = "vanilla")]
+    loader: String,
+    /// Exact loader version; defaults to the latest compatible one.
+    #[arg(long)]
+    loader_version: Option<String>,
+    /// Display name; defaults to the version and loader.
+    #[arg(long)]
+    name: Option<String>,
+    /// Server directory; defaults to <data dir>/servers/<name>.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Maximum Java heap in MiB written into the start script.
+    #[arg(long)]
+    memory: Option<u32>,
+    /// Server port written into server.properties.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Java executable used by the installer and start script.
+    #[arg(long)]
+    java: Option<PathBuf>,
+    /// Write eula=true; without this flag eula.txt is created with eula=false.
+    #[arg(long)]
+    accept_eula: bool,
+}
+
+#[derive(Args)]
 #[cfg(feature = "self-update")]
 struct UpdateArgs {
     /// Only report whether a newer version exists.
@@ -431,6 +501,7 @@ pub async fn run() -> Result<(), CliError> {
         Some(Command::Search(args)) => run_search(args).await,
         Some(Command::Download(args)) => run_download(args).await,
         Some(Command::Modpack(args)) => run_modpack(args).await,
+        Some(Command::Server(args)) => run_server(args).await,
         Some(Command::Config(args)) => run_config(args.action),
         #[cfg(feature = "self-update")]
         Some(Command::Update(args)) => run_update(args).await,
@@ -453,6 +524,7 @@ fn command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Search(_)) => "search",
         Some(Command::Download(_)) => "download",
         Some(Command::Modpack(_)) => "modpack",
+        Some(Command::Server(_)) => "server",
         Some(Command::Config(_)) => "config",
         #[cfg(feature = "self-update")]
         Some(Command::Update(_)) => "update",
@@ -638,6 +710,179 @@ fn parse_loader(name: &str, version: Option<String>) -> Result<LoaderSpec, CliEr
         "forge" => Ok(LoaderSpec::Forge { version }),
         "neoforge" => Ok(LoaderSpec::NeoForge { version }),
         other => Err(CliError::UnknownLoader(other.to_owned())),
+    }
+}
+
+async fn run_server(args: ServerArgs) -> Result<(), CliError> {
+    match args.action {
+        ServerAction::Install(args) => run_server_install(args).await,
+        ServerAction::List => run_server_list(),
+        ServerAction::Remove { server } => run_server_remove(&server),
+        ServerAction::Start { server } => run_server_start(&server),
+    }
+}
+
+async fn run_server_install(args: ServerInstallArgs) -> Result<(), CliError> {
+    let config = LauncherConfig::load()?;
+    let loader = parse_server_loader(&args.loader)?;
+    let name = args
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_server_name(&args.version, loader));
+    let dir = match args.dir {
+        Some(dir) => dir,
+        None => server::default_dir(&name)?,
+    };
+    let java = args
+        .java
+        .or_else(|| configured_java(&config.java_path))
+        .or_else(|| get_java_executable().map(PathBuf::from));
+    let def = ServerDef {
+        name: name.clone(),
+        dir,
+        minecraft_version: args.version,
+        loader,
+        loader_version: args.loader_version.unwrap_or_default(),
+        java: java
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        memory_mb: args.memory.unwrap_or_else(server::default_memory_mb),
+        port: args.port.unwrap_or(25565),
+    };
+    let mut servers = server::load()?;
+    if servers.iter().any(|existing| existing.dir == def.dir) {
+        return Err(CliError::Server(ServerError::Duplicate(
+            def.dir.display().to_string(),
+        )));
+    }
+    println!(
+        "{}",
+        tf(
+            "cli.server.installing",
+            &[
+                ("name", name.as_str()),
+                ("version", def.minecraft_version.as_str()),
+                ("loader", loader.label()),
+            ],
+        )
+    );
+    let mirror = config.download_mirror.trim().to_owned();
+    let accept_eula = args.accept_eula;
+    let installed = tokio::task::spawn_blocking(move || {
+        let mut reporter = |stage: String| println!("{stage}");
+        server::install::install(&def, &mirror, accept_eula, &mut reporter)
+    })
+    .await
+    .map_err(|error| CliError::Task(error.to_string()))??;
+    let directory = installed.dir.display().to_string();
+    server::add(&mut servers, installed)?;
+    println!(
+        "{}",
+        tf(
+            "cli.server.installed",
+            &[("name", name.as_str()), ("dir", directory.as_str())],
+        )
+    );
+    Ok(())
+}
+
+fn run_server_list() -> Result<(), CliError> {
+    let servers = server::load()?;
+    if servers.is_empty() {
+        println!("{}", t("cli.server.list_empty"));
+        return Ok(());
+    }
+    for server in &servers {
+        let directory = server.dir.display().to_string();
+        println!(
+            "{}",
+            tf(
+                "cli.server.item",
+                &[
+                    ("name", server.name.as_str()),
+                    ("version", server.minecraft_version.as_str()),
+                    ("loader", server.loader.label()),
+                    ("dir", directory.as_str()),
+                ],
+            )
+        );
+    }
+    Ok(())
+}
+
+fn run_server_remove(key: &str) -> Result<(), CliError> {
+    let mut servers = server::load()?;
+    let Some(removed) = server::remove(&mut servers, key)? else {
+        return Err(usage("cli.server.not_found", &[("server", key)]));
+    };
+    println!(
+        "{}",
+        tf("cli.server.removed", &[("name", removed.name.as_str())])
+    );
+    Ok(())
+}
+
+fn run_server_start(key: &str) -> Result<(), CliError> {
+    let servers = server::load()?;
+    let Some(def) = server::find(&servers, key).cloned() else {
+        return Err(usage("cli.server.not_found", &[("server", key)]));
+    };
+    if !def.installed() {
+        return Err(usage("cli.server.not_installed", &[("server", key)]));
+    }
+    let directory = def.dir.display().to_string();
+    let mut handle = server::process::ServerHandle::start(&def, |line| println!("{line}"))?;
+    println!(
+        "{}",
+        tf("cli.server.started", &[("dir", directory.as_str())])
+    );
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            handle.send(&line)?;
+        }
+        if let Some(status) = handle.try_wait()? {
+            let status = status.to_string();
+            println!(
+                "{}",
+                tf("cli.server.exited", &[("status", status.as_str())])
+            );
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn parse_server_loader(name: &str) -> Result<ServerLoader, CliError> {
+    match name.to_ascii_lowercase().as_str() {
+        "" | "vanilla" => Ok(ServerLoader::Vanilla),
+        "fabric" => Ok(ServerLoader::Fabric),
+        "quilt" => Ok(ServerLoader::Quilt),
+        "forge" => Ok(ServerLoader::Forge),
+        "neoforge" => Ok(ServerLoader::NeoForge),
+        other => Err(CliError::UnknownServerLoader(other.to_owned())),
+    }
+}
+
+fn default_server_name(version: &str, loader: ServerLoader) -> String {
+    if loader == ServerLoader::Vanilla {
+        format!("server-{version}")
+    } else {
+        format!("server-{version}-{}", loader.label().to_ascii_lowercase())
     }
 }
 

@@ -18,6 +18,7 @@ use crate::core::logging;
 use crate::core::modpack;
 use crate::core::modrinth::{InstallOutcome, ModSearchHit, ModSearchResult, ProjectType};
 use crate::core::region::Region;
+use crate::core::server::{self, ServerDef};
 use crate::core::tasks::{TaskEvent, TaskManager};
 #[cfg(feature = "self-update")]
 use crate::core::update::{self, Release};
@@ -77,6 +78,12 @@ pub(crate) enum Message {
         name: String,
         result: Result<(), AuthError>,
     },
+    /// 服务端安装阶段说明。
+    ServerProgress(String),
+    /// 服务端安装结果；成功时携带解析后的定义。
+    ServerInstalled(Result<ServerDef, String>),
+    /// 服务端控制台输出的一行。
+    ServerLine(String),
     /// 自更新检查结果；`Some(release)` 表示发现了可用的新版本。
     #[cfg(feature = "self-update")]
     UpdateChecked(Result<Option<Release>, String>),
@@ -107,6 +114,8 @@ pub(crate) enum DirPickTarget {
     Existing(usize),
     /// 安装页/启动页的目录切换器。
     Switch,
+    /// 服务端安装表单的目录输入框。
+    ServerDir,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -116,11 +125,12 @@ pub(crate) enum Page {
     Settings,
 }
 
-/// 安装页内的两个区：安装实例与安装内容。
+/// 安装页内的三个区：安装实例、安装内容与服务端。
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(crate) enum InstallSection {
     Instance,
     Content,
+    Server,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -317,6 +327,27 @@ pub(crate) struct App {
     pub(crate) modpack_progress: Option<String>,
     pub(crate) modpack_notice: Option<String>,
     pub(crate) modpack_error: Option<String>,
+    // 服务端
+    pub(crate) servers: Vec<ServerDef>,
+    pub(crate) server_selected: Option<usize>,
+    pub(crate) server_version: String,
+    pub(crate) server_name: String,
+    pub(crate) server_dir: String,
+    pub(crate) server_loader: LoaderChoice,
+    pub(crate) server_loader_version: String,
+    pub(crate) server_memory: u32,
+    pub(crate) server_port: u16,
+    pub(crate) server_eula: bool,
+    pub(crate) server_installing: bool,
+    pub(crate) server_progress: Option<String>,
+    pub(crate) server_notice: Option<String>,
+    pub(crate) server_error: Option<String>,
+    /// 当前由界面启动的服务端进程；同一时间只允许一个。
+    pub(crate) server_runtime: Option<server::process::ServerHandle>,
+    pub(crate) server_console: Vec<String>,
+    pub(crate) server_input: String,
+    /// 已请求停止的时间，超时未退出则强制结束。
+    pub(crate) server_stop_at: Option<std::time::Instant>,
     pub(crate) logging_in: bool,
     pub(crate) log: Vec<String>,
     #[cfg(feature = "self-update")]
@@ -352,6 +383,11 @@ impl App {
         });
         // 留空表示启动时按游戏版本自动匹配本机 Java
         let java_path = config.java_path.trim().to_owned();
+        let server_memory = if config.memory_mb > 0 {
+            config.memory_mb
+        } else {
+            server::default_memory_mb()
+        };
         let mut app = Self {
             auth: Arc::new(auth),
             handle,
@@ -419,6 +455,24 @@ impl App {
             modpack_progress: None,
             modpack_notice: None,
             modpack_error: None,
+            servers: server::load().unwrap_or_default(),
+            server_selected: None,
+            server_version: String::new(),
+            server_name: String::new(),
+            server_dir: String::new(),
+            server_loader: LoaderChoice::Vanilla,
+            server_loader_version: String::new(),
+            server_memory,
+            server_port: 25565,
+            server_eula: false,
+            server_installing: false,
+            server_progress: None,
+            server_notice: None,
+            server_error: None,
+            server_runtime: None,
+            server_console: Vec::new(),
+            server_input: String::new(),
+            server_stop_at: None,
             logging_in: false,
             log: Vec::new(),
             #[cfg(feature = "self-update")]
@@ -431,6 +485,9 @@ impl App {
             }
             app.versions = versions;
             app.versions_requested = true;
+        }
+        if app.server_version.trim().is_empty() {
+            app.server_version = app.install_version.clone();
         }
         app.reload_accounts();
         app.scan_installed();
@@ -973,6 +1030,7 @@ impl eframe::App for App {
                                 }
                             }
                             DirPickTarget::Switch => self.use_dir(&path),
+                            DirPickTarget::ServerDir => self.server_dir = path,
                         },
                         None => self.log.push(t("settings.browse_none").to_owned()),
                     }
@@ -996,6 +1054,51 @@ impl eframe::App for App {
                             ));
                         }
                     }
+                }
+                Message::ServerProgress(line) => self.server_progress = Some(line),
+                Message::ServerInstalled(result) => {
+                    self.server_installing = false;
+                    self.server_progress = None;
+                    match result {
+                        Ok(def) => {
+                            let directory = def.dir.clone();
+                            match server::load() {
+                                Ok(mut list) => {
+                                    if let Err(error) = server::add(&mut list, def.clone()) {
+                                        logging::error("server", &error.to_string());
+                                        self.server_error = Some(error.to_string());
+                                    }
+                                    self.servers = list;
+                                    self.server_selected = self
+                                        .servers
+                                        .iter()
+                                        .position(|entry| entry.dir == directory);
+                                }
+                                Err(error) => {
+                                    logging::error("server", &error.to_string());
+                                    self.server_error = Some(error.to_string());
+                                }
+                            }
+                            let notice =
+                                tf("server.installed", &[("name", def.name.as_str())]);
+                            logging::info(&notice);
+                            self.server_notice = Some(notice.clone());
+                            self.log.push(notice);
+                        }
+                        Err(error) => {
+                            logging::error("server", &error);
+                            let line =
+                                tf("server.install_failed", &[("error", error.as_str())]);
+                            self.server_error = Some(line.clone());
+                            self.log.push(line);
+                        }
+                    }
+                }
+                Message::ServerLine(line) => {
+                    if self.server_console.len() >= 800 {
+                        self.server_console.remove(0);
+                    }
+                    self.server_console.push(line);
                 }
                 #[cfg(feature = "self-update")]
                 Message::UpdateChecked(result) => {
@@ -1034,6 +1137,9 @@ impl eframe::App for App {
                                 {
                                     self.install_version = latest.id.clone();
                                 }
+                            }
+                            if self.server_version.trim().is_empty() {
+                                self.server_version = self.install_version.clone();
                             }
                         }
                         Err(error) => self.versions_error = Some(error),
@@ -1188,6 +1294,7 @@ impl eframe::App for App {
         }
 
         self.request_region(&ctx);
+        self.poll_server_runtime(&ctx);
 
         let current_dir = self.minecraft_dir().display().to_string();
         if current_dir != self.installed_dir {

@@ -151,7 +151,7 @@ const MIRROR_MAPPINGS: &[(&str, &str)] = &[
 ];
 
 /// 把官方下载地址替换成镜像地址；`mirror` 为空或地址已在镜像上时保持原样。
-fn mirror_url(url: &str, mirror: &str) -> String {
+pub(crate) fn mirror_url(url: &str, mirror: &str) -> String {
     let mirror = mirror.trim().trim_end_matches('/');
     if mirror.is_empty() || url.starts_with(mirror) {
         return url.to_owned();
@@ -703,7 +703,9 @@ fn resolve_installer_version(
     }
 }
 
-fn ensure_java_available(java_executable: &Path) -> Result<(), mc_launcher_core::LauncherError> {
+pub(crate) fn ensure_java_available(
+    java_executable: &Path,
+) -> Result<(), mc_launcher_core::LauncherError> {
     let failure = |message: String| mc_launcher_core::LauncherError::Io {
         source: std::io::Error::other(message),
     };
@@ -726,7 +728,7 @@ fn ensure_java_available(java_executable: &Path) -> Result<(), mc_launcher_core:
     }
 }
 
-fn normalize_forge_version(minecraft_version: &str, version: &str) -> String {
+pub(crate) fn normalize_forge_version(minecraft_version: &str, version: &str) -> String {
     if version.contains('-') || minecraft_version.trim().is_empty() {
         version.to_owned()
     } else {
@@ -877,7 +879,7 @@ where
     install_version_files(&version, base, mirror, reporter, files)
 }
 
-fn fetch_version_json(
+pub(crate) fn fetch_version_json(
     version_id: &str,
     mirror: &str,
 ) -> Result<VersionJson, mc_launcher_core::LauncherError> {

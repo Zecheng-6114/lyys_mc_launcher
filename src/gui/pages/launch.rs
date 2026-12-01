@@ -100,6 +100,9 @@ impl App {
                         ui.add(egui::widgets::Spinner::new().size(14.0));
                     }
                 });
+                ui.add_space(8.0);
+                ui.separator();
+                self.launch_server_section(ui);
             });
     }
 

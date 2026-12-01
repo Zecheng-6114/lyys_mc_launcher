@@ -8,7 +8,7 @@ use crate::core::tasks::{InstallRequest, InstallTaskStatus};
 use crate::gui::app::{App, InstallSection, LoaderChoice, Message};
 
 impl App {
-    /// 安装页入口：在「安装实例」与「安装内容」两个区之间切换。
+    /// 安装页入口：在「安装实例」「安装内容」与「服务端」三个区之间切换。
     pub(crate) fn install_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(
@@ -21,11 +21,17 @@ impl App {
                 InstallSection::Content,
                 t("install.section.content"),
             );
+            ui.selectable_value(
+                &mut self.install_section,
+                InstallSection::Server,
+                t("install.section.server"),
+            );
         });
         ui.separator();
         match self.install_section {
             InstallSection::Instance => self.instance_install_page(ui),
             InstallSection::Content => self.mods_page(ui),
+            InstallSection::Server => self.server_install_section(ui),
         }
     }
 

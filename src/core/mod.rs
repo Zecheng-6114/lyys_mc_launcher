@@ -8,6 +8,7 @@ pub mod logging;
 pub mod modpack;
 pub mod modrinth;
 pub mod region;
+pub mod server;
 pub mod tasks;
 #[cfg(feature = "self-update")]
 pub mod update;
