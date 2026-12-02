@@ -10,14 +10,16 @@ use mc_launcher_core::loader::LoaderKind;
 use mc_launcher_core::loader::common::{LoaderSpec, LoaderVersion};
 
 use crate::core::auth::{AccountSession, Auth, AuthError, SessionState};
-use crate::core::config::{DEFAULT_MINECRAFT_DIR, LauncherConfig};
+use crate::core::config::{ConfigError, DEFAULT_MINECRAFT_DIR, LauncherConfig};
 use crate::core::i18n::{self, Language, t, tf};
 use crate::core::install::{self, AvailableVersion};
 use crate::core::instance::{self, InstanceLayout};
 use crate::core::java::{self, JavaRuntime};
 use crate::core::logging;
 use crate::core::modpack;
-use crate::core::modrinth::{InstallOutcome, ModSearchHit, ModSearchResult, ProjectType};
+use crate::core::modrinth::{
+    InstallOutcome, InstalledMod, ModSearchHit, ModSearchResult, ProjectType,
+};
 use crate::core::region::Region;
 use crate::core::server::{self, ServerDef};
 use crate::core::tasks::{TaskEvent, TaskManager};
@@ -430,11 +432,7 @@ impl App {
             env!("CARGO_PKG_VERSION"),
             language.code()
         ));
-        let config_status = load_error.map(|error| {
-            let error = error.to_string();
-            logging::error("config", &error);
-            tf("error.config_load", &[("error", error.as_str())])
-        });
+        let config_status = load_error.map(Self::describe_config_load_error);
         // 留空表示启动时按游戏版本自动匹配本机 Java
         let java_path = config.java_path.trim().to_owned();
         let server_memory = if config.memory_mb > 0 {
@@ -510,7 +508,7 @@ impl App {
             modpack_progress: None,
             modpack_notice: None,
             modpack_error: None,
-            servers: server::load().unwrap_or_default(),
+            servers: Self::load_startup_servers(),
             server_selected: None,
             server_version: String::new(),
             server_name: String::new(),
@@ -547,20 +545,42 @@ impl App {
             #[cfg(feature = "self-update")]
             update_state: UpdateState::Idle,
         };
-        // 先用上次缓存的版本列表，避免每次启动都要等网络
-        if let Some(versions) = install::cached_versions() {
-            if let Some(latest) = versions.iter().find(|entry| entry.kind == "release") {
-                app.install_version = latest.id.clone();
-            }
-            app.versions = versions;
-            app.versions_requested = true;
-        }
+        app.prime_cached_versions();
         if app.server_version.trim().is_empty() {
             app.server_version = app.install_version.clone();
         }
         app.reload_accounts();
         app.scan_installed();
         app
+    }
+
+    /// 配置加载失败的界面提示文案；错误详情同时写入文件日志。
+    fn describe_config_load_error(error: ConfigError) -> String {
+        let error = error.to_string();
+        logging::error("config", &error);
+        tf("error.config_load", &[("error", error.as_str())])
+    }
+
+    /// 启动时读取服务端列表；失败只记日志，界面按空列表处理。
+    fn load_startup_servers() -> Vec<ServerDef> {
+        match server::load() {
+            Ok(servers) => servers,
+            Err(error) => {
+                logging::error("server", &error.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    /// 先用上次缓存的版本列表，避免每次启动都要等网络。
+    fn prime_cached_versions(&mut self) {
+        if let Some(versions) = install::cached_versions() {
+            if let Some(latest) = versions.iter().find(|entry| entry.kind == "release") {
+                self.install_version = latest.id.clone();
+            }
+            self.versions = versions;
+            self.versions_requested = true;
+        }
     }
 
     pub(crate) fn reload_accounts(&mut self) {
@@ -668,46 +688,11 @@ impl App {
         for warning in &scan.warnings {
             logging::error("instance", warning);
         }
-        let mut instances: Vec<InstalledInstance> = Vec::new();
-        let mut shadowed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for entry in scan.instances {
-            if !entry.runtime_installed {
-                logging::error(
-                    "instance",
-                    &format!("{}: runtime {} is missing", entry.record.id, entry.record.version_id),
-                );
-            }
-            shadowed.insert(entry.record.version_id.clone());
-            let (loader, game_version) = inspect_instance(&dir, &entry.record.version_id);
-            instances.push(InstalledInstance {
-                id: entry.record.id.clone(),
-                name: entry.record.name.trim().to_owned(),
-                version_id: entry.record.version_id.clone(),
-                loader,
-                game_version,
-                managed: true,
-                record: Some(entry),
-            });
-        }
+        let (mut instances, shadowed) = collect_managed_instances(&dir, scan.instances);
         match install::installed_versions(&dir) {
             Ok(versions) => {
                 self.installed_error = None;
-                for id in versions {
-                    if shadowed.contains(&id) {
-                        continue;
-                    }
-                    let (loader, game_version) = inspect_instance(&dir, &id);
-                    let name = self.config.instance_name(&id).to_owned();
-                    instances.push(InstalledInstance {
-                        id: id.clone(),
-                        name,
-                        version_id: id,
-                        loader,
-                        game_version,
-                        managed: false,
-                        record: None,
-                    });
-                }
+                instances.extend(self.collect_legacy_instances(&dir, versions, &shadowed));
             }
             Err(error) => {
                 self.installed_error = Some(error.to_string());
@@ -731,6 +716,33 @@ impl App {
             self.mod_instance_id = None;
         }
         self.installed = instances;
+    }
+
+    /// 收集未被独立实例覆盖的旧版本目录。
+    fn collect_legacy_instances(
+        &self,
+        dir: &Path,
+        ids: Vec<String>,
+        shadowed: &std::collections::HashSet<String>,
+    ) -> Vec<InstalledInstance> {
+        let mut instances = Vec::new();
+        for id in ids {
+            if shadowed.contains(&id) {
+                continue;
+            }
+            let (loader, game_version) = inspect_instance(dir, &id);
+            let name = self.config.instance_name(&id).to_owned();
+            instances.push(InstalledInstance {
+                id: id.clone(),
+                name,
+                version_id: id,
+                loader,
+                game_version,
+                managed: false,
+                record: None,
+            });
+        }
+        instances
     }
 
     pub(crate) fn instance_entry(&self, key: &str) -> Option<&InstalledInstance> {
@@ -788,32 +800,40 @@ impl App {
     }
 
     pub(crate) fn effective_java(&self, instance: &str) -> Option<PathBuf> {
-        let configured = if let Some(entry) = self.instance_entry(instance) {
-            if entry.managed {
-                entry
-                    .record
-                    .as_ref()
-                    .map(|record| record.record.java_path.trim())
-                    .unwrap_or("")
-            } else {
-                match self
-                    .config
-                    .active_dir()
-                    .and_then(|dir| dir.instances.get(instance))
-                {
-                    Some(config) if !config.use_global => config.java_path.trim(),
-                    _ => "",
-                }
-            }
-        } else {
-            ""
-        };
+        let configured = self.instance_java(instance);
         let path = if configured.is_empty() {
             self.java_path.trim()
         } else {
             configured
         };
         (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+
+    /// 实例自身指定的 Java；为空表示沿用全局设置。
+    fn instance_java(&self, instance: &str) -> &str {
+        if let Some(entry) = self.instance_entry(instance) {
+            if entry.managed {
+                return entry
+                    .record
+                    .as_ref()
+                    .map(|record| record.record.java_path.trim())
+                    .unwrap_or("");
+            }
+            return self.legacy_instance_java(instance);
+        }
+        ""
+    }
+
+    /// 旧实例的 Java 设置受 use_global 控制，与 isolate 的判断方式保持一致。
+    fn legacy_instance_java(&self, instance: &str) -> &str {
+        match self
+            .config
+            .active_dir()
+            .and_then(|dir| dir.instances.get(instance))
+        {
+            Some(config) if !config.use_global => config.java_path.trim(),
+            _ => "",
+        }
     }
 
     pub(crate) fn effective_memory(&self, instance: &str) -> u32 {
@@ -881,6 +901,11 @@ impl App {
         self.config.memory_mb = self.memory_mb;
         self.config.language = i18n::current().code().to_owned();
         self.config.download_mirror = self.config.download_mirror.trim().to_owned();
+        self.save_config_file();
+    }
+
+    /// 保存配置并同步界面状态提示；失败详情写文件日志。
+    fn save_config_file(&mut self) {
         match self.config.save() {
             Ok(path) => {
                 let path = path.display().to_string();
@@ -933,15 +958,9 @@ impl App {
         });
     }
 
-    /// 目录下拉框与浏览按钮，安装页和启动页共用；标签由调用方摆放，方便对齐表单。
-    pub(crate) fn dir_picker(&mut self, ui: &mut egui::Ui) {
-        let current = self
-            .config
-            .active_dir()
-            .map(|dir| dir.path.trim().to_owned())
-            .unwrap_or_default();
-        let choices: Vec<(String, String)> = self
-            .config
+    /// 已登记目录的下拉选项：(路径, 显示标签)。
+    fn dir_choices(&self) -> Vec<(String, String)> {
+        self.config
             .minecraft_dirs
             .iter()
             .map(|dir| {
@@ -954,27 +973,27 @@ impl App {
                 };
                 (path, label)
             })
-            .collect();
+            .collect()
+    }
+
+    /// 目录下拉框与浏览按钮，安装页和启动页共用；标签由调用方摆放，方便对齐表单。
+    pub(crate) fn dir_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .config
+            .active_dir()
+            .map(|dir| dir.path.trim().to_owned())
+            .unwrap_or_default();
+        let choices = self.dir_choices();
         let selected_text = choices
             .iter()
             .find(|(path, _)| path == &current)
             .map(|(_, label)| label.clone())
             .unwrap_or_else(|| current.clone());
         let mut selected = current.clone();
-        ui.horizontal(|ui| {
-            // 限宽，避免长路径把整行控件顶出可见区域
-            egui::ComboBox::from_id_salt("active_minecraft_dir")
-                .width(260.0)
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for (path, label) in &choices {
-                        ui.selectable_value(&mut selected, path.clone(), label);
-                    }
-                });
-            if ui.button(t("settings.browse")).clicked() {
-                self.request_dir_pick(DirPickTarget::Switch, ui.ctx());
-            }
-        });
+        let browse = dir_picker_row(ui, &choices, &selected_text, &mut selected);
+        if browse {
+            self.request_dir_pick(DirPickTarget::Switch, ui.ctx());
+        }
         if selected != current {
             self.use_dir(&selected);
         }
@@ -985,17 +1004,7 @@ impl App {
     pub(crate) fn persist_java(&mut self) {
         self.config.java_path = self.java_path.trim().to_owned();
         self.config.java_versions = self.java_candidates();
-        match self.config.save() {
-            Ok(path) => {
-                let path = path.display().to_string();
-                self.config_status = Some(tf("common.saved_to", &[("path", path.as_str())]));
-            }
-            Err(error) => {
-                let error = error.to_string();
-                logging::error("config", &error);
-                self.config_status = Some(tf("error.save_failed", &[("error", error.as_str())]));
-            }
-        }
+        self.save_config_file();
     }
 
     pub(crate) fn start_login(&mut self, ctx: &egui::Context) {
@@ -1035,6 +1044,509 @@ impl App {
             ctx.request_repaint();
         });
     }
+
+    /// 后台安装任务事件的分发。
+    fn handle_task_event(&mut self, event: TaskEvent) {
+        match event {
+            TaskEvent::Progress { id, progress } => {
+                self.tasks.update_progress(id, progress);
+            }
+            TaskEvent::Done {
+                id,
+                ok,
+                message,
+                version_id,
+            } => self.handle_install_done(id, ok, message, version_id),
+        }
+    }
+
+    /// 安装任务收尾：记录结果、成功后登记独立实例，再刷新列表与任务队列。
+    fn handle_install_done(
+        &mut self,
+        id: u64,
+        ok: bool,
+        message: String,
+        version_id: Option<String>,
+    ) {
+        self.tasks.finish(id, ok, message.clone());
+        self.log.push(message);
+        // 安装成功后创建独立实例；配置写回放在界面线程，
+        // 避免后台安装线程覆盖尚未保存的设置。
+        if let (true, Some(version)) = (ok, version_id) {
+            let target = self
+                .tasks
+                .tasks()
+                .iter()
+                .find(|task| task.id == id)
+                .map(|task| {
+                    (
+                        task.request.dir.clone(),
+                        task.request.name.trim().to_owned(),
+                        task.request.layout,
+                    )
+                });
+            if let Some((dir, name, layout)) = target {
+                // 与 instance::create_for_version 等价的记录构造；拆出来
+                // 是为了和整合包安装共用 create_instance_record。
+                let base = if name.is_empty() {
+                    version.as_str()
+                } else {
+                    name.as_str()
+                };
+                let id = instance::unique_id(&dir, base);
+                let mut record = instance::InstanceRecord::new(id, name, version.clone());
+                record.layout = layout;
+                record.source = "local".to_owned();
+                if layout == InstanceLayout::Version {
+                    record.game_dir = format!("versions/{version}");
+                }
+                let info = format!(
+                    "created instance {} ({:?}) for version {}",
+                    record.id, record.layout, version
+                );
+                self.create_instance_record(
+                    &dir,
+                    record,
+                    layout == InstanceLayout::Instance,
+                    &info,
+                );
+            }
+        }
+        self.scan_installed();
+        self.tasks.dispatch();
+    }
+
+    /// 创建实例记录并切换选中项；失败时写文件日志与界面日志面板。
+    /// 两个安装入口的成功日志文案不同，info 由调用方传入以保持日志内容不变。
+    fn create_instance_record(
+        &mut self,
+        dir: &Path,
+        record: instance::InstanceRecord,
+        make_game_dir: bool,
+        info: &str,
+    ) {
+        match instance::create(dir, record, make_game_dir) {
+            Ok(created) => {
+                logging::info(info);
+                self.launch_version = created.id().to_owned();
+            }
+            Err(error) => {
+                logging::error("instance", &error.to_string());
+                self.log.push(tf(
+                    "error.instance_create",
+                    &[("error", error.to_string().as_str())],
+                ));
+            }
+        }
+    }
+
+    /// 整合包安装收尾：成功登记实例记录，失败清理半成品实例。
+    fn handle_modpack_done(
+        &mut self,
+        dir: PathBuf,
+        result: Result<modpack::InstallReport, String>,
+        target: Option<(String, String, InstanceLayout)>,
+    ) {
+        self.modpack_installing = false;
+        self.modpack_progress = None;
+        self.mod_installing = None;
+        match result {
+            Ok(report) => {
+                let version = report.version_id.clone();
+                logging::info(&format!(
+                    "installed modpack as version {} in {}",
+                    version,
+                    dir.display()
+                ));
+                if let Some((id, name, layout)) = target {
+                    let mut record = instance::InstanceRecord::new(id, name, version.clone());
+                    record.source = "modpack".to_owned();
+                    record.layout = layout;
+                    if layout == InstanceLayout::Version {
+                        record.game_dir = format!("versions/{version}");
+                    }
+                    let info = format!("created modpack instance {}", record.id);
+                    self.create_instance_record(
+                        &dir,
+                        record,
+                        layout == InstanceLayout::Instance,
+                        &info,
+                    );
+                }
+                self.modpack_notice =
+                    Some(tf("modpack.installed", &[("version", version.as_str())]));
+                self.log
+                    .push(tf("modpack.installed", &[("version", version.as_str())]));
+                self.log.push(report.timings.summary());
+                self.scan_installed();
+            }
+            Err(error) => {
+                if let Some((id, _, _)) = target {
+                    // 安装可能已在磁盘建出实例目录；从未建出时 NotFound 属预期，不必记日志。
+                    if let Err(error) = instance::remove(&dir, &id) {
+                        if !matches!(error, instance::InstanceError::NotFound(_)) {
+                            logging::error(
+                                "instance",
+                                &format!("failed to clean up instance {id}: {error}"),
+                            );
+                        }
+                    }
+                }
+                logging::error("modpack", &error);
+                let line = tf("error.modpack_failed", &[("error", error.as_str())]);
+                self.modpack_error = Some(line.clone());
+                self.log.push(line);
+            }
+        }
+    }
+
+    /// 文件夹选择框结果写回；取消时只在日志面板提示。
+    fn handle_dir_picked(&mut self, target: DirPickTarget, path: Option<String>) {
+        self.dir_picking = false;
+        match path {
+            Some(path) => match target {
+                DirPickTarget::NewDir => self.new_dir_path = path,
+                DirPickTarget::Existing(index) => self.set_dir_path(index, path),
+                DirPickTarget::Switch => self.use_dir(&path),
+                DirPickTarget::ServerDir => self.server_dir = path,
+            },
+            None => self.log.push(t("settings.browse_none").to_owned()),
+        }
+    }
+
+    /// 改写已登记目录的路径；改动的是当前目录时同步 active 指针。
+    fn set_dir_path(&mut self, index: usize, path: String) {
+        let was_active = self.config.active_index() == Some(index);
+        if let Some(dir) = self.config.minecraft_dirs.get_mut(index) {
+            dir.path = path;
+        }
+        if was_active {
+            if let Some(path) = self
+                .config
+                .minecraft_dirs
+                .get(index)
+                .map(|dir| dir.path.trim().to_owned())
+            {
+                self.config.active_minecraft_dir = path;
+            }
+        }
+    }
+
+    fn handle_offline_added(&mut self, name: String, result: Result<(), AuthError>) {
+        self.offline_adding = false;
+        match result {
+            Ok(()) => {
+                if self.offline_name.trim() == name.as_str() {
+                    self.offline_name.clear();
+                }
+                self.reload_accounts();
+            }
+            Err(error) => {
+                logging::error("auth", &error.to_string());
+                let detail = error.message();
+                self.log
+                    .push(tf("error.account_add", &[("error", detail.as_str())]));
+            }
+        }
+    }
+
+    fn handle_server_installed(&mut self, result: Result<ServerDef, String>) {
+        self.server_installing = false;
+        self.server_progress = None;
+        match result {
+            Ok(def) => {
+                let directory = def.dir.clone();
+                match server::load() {
+                    Ok(mut list) => {
+                        if let Err(error) = server::add(&mut list, def.clone()) {
+                            logging::error("server", &error.to_string());
+                            self.server_error = Some(error.to_string());
+                        }
+                        self.servers = list;
+                        self.server_selected = self
+                            .servers
+                            .iter()
+                            .position(|entry| entry.dir == directory);
+                    }
+                    Err(error) => {
+                        logging::error("server", &error.to_string());
+                        self.server_error = Some(error.to_string());
+                    }
+                }
+                let notice = tf("server.installed", &[("name", def.name.as_str())]);
+                logging::info(&notice);
+                self.server_notice = Some(notice.clone());
+                self.log.push(notice);
+            }
+            Err(error) => {
+                logging::error("server", &error);
+                let line = tf("server.install_failed", &[("error", error.as_str())]);
+                self.server_error = Some(line.clone());
+                self.log.push(line);
+            }
+        }
+    }
+
+    #[cfg(feature = "self-update")]
+    fn handle_update_checked(&mut self, result: Result<Option<Release>, String>) {
+        self.update_state = match result {
+            Ok(Some(release)) => UpdateState::Available(release),
+            Ok(None) => UpdateState::UpToDate,
+            Err(error) => {
+                logging::error("update", &error);
+                UpdateState::Failed(error)
+            }
+        };
+    }
+
+    #[cfg(feature = "self-update")]
+    fn handle_update_installed(&mut self, result: Result<String, String>) {
+        self.update_state = match result {
+            Ok(version) => {
+                logging::info(&format!("updated launcher to {version}"));
+                UpdateState::Installed(version)
+            }
+            Err(error) => {
+                logging::error("update", &error);
+                UpdateState::Failed(error)
+            }
+        };
+    }
+
+    fn handle_versions_loaded(&mut self, result: Result<Vec<AvailableVersion>, String>) {
+        self.versions_loading = false;
+        match result {
+            Ok(versions) => {
+                install::store_versions(&versions);
+                self.versions = versions;
+                self.versions_error = None;
+                if self.install_version.trim().is_empty() {
+                    if let Some(latest) = self.versions.iter().find(|entry| entry.kind == "release")
+                    {
+                        self.install_version = latest.id.clone();
+                    }
+                }
+                if self.server_version.trim().is_empty() {
+                    self.server_version = self.install_version.clone();
+                }
+            }
+            Err(error) => self.versions_error = Some(error),
+        }
+    }
+
+    fn handle_loader_versions(
+        &mut self,
+        key: (LoaderChoice, String),
+        result: Result<Vec<String>, String>,
+    ) {
+        match result {
+            Ok(versions) => {
+                if let Some(kind) = key.0.kind() {
+                    install::store_loader_versions(kind, &key.1, &versions);
+                }
+                if self.loader_versions_key.as_ref() == Some(&key) {
+                    self.loader_versions = versions;
+                    self.loader_versions_error = None;
+                    self.loader_versions_loading = false;
+                }
+            }
+            Err(error) => {
+                if self.loader_versions_key.as_ref() == Some(&key) {
+                    self.loader_versions_error = Some(error);
+                    self.loader_versions_loading = false;
+                }
+            }
+        }
+    }
+
+    fn handle_mod_search(
+        &mut self,
+        ctx: &egui::Context,
+        page: u32,
+        result: Result<ModSearchResult, String>,
+    ) {
+        self.mod_searching = false;
+        match result {
+            Ok(result) => {
+                self.mod_page = page;
+                self.mod_results = result.hits;
+                self.mod_total = result.total_hits;
+                self.mod_error = None;
+                self.cache_result_icons(ctx);
+            }
+            Err(error) => self.mod_error = Some(error),
+        }
+    }
+
+    fn handle_mod_installed(
+        &mut self,
+        dir: PathBuf,
+        game_version: String,
+        loader: String,
+        kind: ProjectType,
+        result: Result<InstallOutcome, String>,
+    ) {
+        self.mod_installing = None;
+        self.mod_progress = None;
+        match result {
+            Ok(outcome) => {
+                // 安装期间切换了类型或目录时，不再把记录写进当前视图
+                let same_target = self.mod_kind == kind
+                    && self.installed_kind == Some(kind)
+                    && self.installed_mods_dir == dir.display().to_string();
+                if same_target {
+                    self.merge_installed_mods(&dir, kind, &outcome, &game_version, &loader);
+                }
+                let root_name = outcome
+                    .root()
+                    .map(|installed| installed.filename.as_str())
+                    .unwrap_or_else(|| t("content.generic"));
+                let dependencies = outcome.installed.len().saturating_sub(1);
+                let directory = dir.display().to_string();
+                let mut notice = tf(
+                    "install.installed_into",
+                    &[("name", root_name), ("dir", directory.as_str())],
+                );
+                if dependencies > 0 {
+                    let dependencies = dependencies.to_string();
+                    notice.push_str(&tf(
+                        "content.dependencies_suffix",
+                        &[("count", dependencies.as_str())],
+                    ));
+                }
+                if !outcome.skipped.is_empty() {
+                    let skipped = outcome.skipped.join(", ");
+                    notice.push_str(&tf(
+                        "content.missing_dependencies_suffix",
+                        &[("list", skipped.as_str())],
+                    ));
+                }
+                self.mod_notice = Some(notice);
+                logging::info(&format!(
+                    "installed {} file(s) into {}",
+                    outcome.installed.len(),
+                    dir.display()
+                ));
+            }
+            Err(error) => self.mod_error = Some(error),
+        }
+    }
+
+    /// 把安装结果合并进清单：清理指向同一 jar 的旧键、删除被替换的旧文件，最后落盘。
+    fn merge_installed_mods(
+        &mut self,
+        dir: &Path,
+        kind: ProjectType,
+        outcome: &InstallOutcome,
+        game_version: &str,
+        loader: &str,
+    ) {
+        for (index, installed) in outcome.installed.iter().enumerate() {
+            self.merge_installed_mod(dir, installed, index, game_version, loader);
+        }
+        self.save_installed_mods(dir, kind);
+    }
+
+    /// 写入单个 jar 的清单记录；索引 0 是用户指定的主项目。
+    fn merge_installed_mod(
+        &mut self,
+        dir: &Path,
+        installed: &InstalledMod,
+        index: usize,
+        game_version: &str,
+        loader: &str,
+    ) {
+        let old = self.installed_mods.get(&installed.project_id).cloned();
+        if let Some(duplicate) = self.duplicate_mod_key(installed) {
+            self.installed_mods.remove(&duplicate);
+        }
+        if let Some(old) = &old {
+            remove_replaced_mod_file(dir, old, &installed.filename);
+        }
+        // 用户主动安装的项目不再算作自动前置
+        let auto = if index == 0 {
+            false
+        } else {
+            old.map(|record| record.auto).unwrap_or(true)
+        };
+        self.installed_mods.insert(
+            installed.project_id.clone(),
+            ModRecord {
+                filename: installed.filename.clone(),
+                version_id: installed.version_id.clone(),
+                version_number: installed.version_number.clone(),
+                game_version: game_version.to_owned(),
+                loader: loader.to_owned(),
+                auto,
+                dependencies: installed.dependencies.clone(),
+            },
+        );
+        self.mod_updates.remove(&installed.project_id);
+    }
+
+    /// 旧清单可能用 slug 作键，重装后清掉指向同一个 jar 的旧记录。
+    fn duplicate_mod_key(&self, installed: &InstalledMod) -> Option<String> {
+        self.installed_mods
+            .iter()
+            .find(|(key, record)| {
+                key.as_str() != installed.project_id.as_str()
+                    && record.filename == installed.filename
+            })
+            .map(|(key, _)| key.clone())
+    }
+
+    fn handle_mod_updates(&mut self, dir: PathBuf, updates: HashMap<String, (String, String)>) {
+        if dir.display().to_string() == self.installed_mods_dir {
+            self.mod_updates = updates
+                .into_iter()
+                .filter(|(key, (latest, _))| {
+                    self.installed_mods
+                        .get(key)
+                        .map_or(false, |record| &record.version_id != latest)
+                })
+                .collect();
+        }
+    }
+}
+
+/// 目录下拉框与浏览按钮；返回是否点击了浏览按钮。
+fn dir_picker_row(
+    ui: &mut egui::Ui,
+    choices: &[(String, String)],
+    selected_text: &str,
+    selected: &mut String,
+) -> bool {
+    let mut browse = false;
+    ui.horizontal(|ui| {
+        // 限宽，避免长路径把整行控件顶出可见区域
+        egui::ComboBox::from_id_salt("active_minecraft_dir")
+            .width(260.0)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                for (path, label) in choices {
+                    ui.selectable_value(selected, path.clone(), label);
+                }
+            });
+        if ui.button(t("settings.browse")).clicked() {
+            browse = true;
+        }
+    });
+    browse
+}
+
+/// 删除被替换的旧 jar；用户可能已手动删除，NotFound 属预期。
+fn remove_replaced_mod_file(dir: &Path, old: &ModRecord, current_filename: &str) {
+    if old.filename == current_filename {
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(dir.join(&old.filename)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            logging::error(
+                "content",
+                &format!("failed to remove old mod jar: {error}"),
+            );
+        }
+    }
 }
 
 fn loader_tag(version_id: &str) -> Option<&'static str> {
@@ -1056,37 +1568,105 @@ fn inspect_instance(minecraft_dir: &Path, version_id: &str) -> (Option<&'static 
         .join("versions")
         .join(version_id)
         .join(format!("{version_id}.json"));
-    let Ok(json) = std::fs::read_to_string(&path) else {
+    let Some(json) = read_version_json(&path) else {
         return (loader_tag(version_id), None);
     };
-    let loader = loader_tag(version_id).or_else(|| {
-        if json.contains("net.fabricmc") {
-            Some("Fabric")
-        } else if json.contains("org.quiltmc") {
-            Some("Quilt")
-        } else if json.contains("net.neoforged") {
-            Some("NeoForge")
-        } else if json.contains("net.minecraftforge") {
-            Some("Forge")
-        } else {
+    let loader = loader_tag(version_id).or_else(|| json_loader_tag(&json));
+    let game_version = json_game_version(&json, version_id, &path);
+    (loader, game_version)
+}
+
+/// 读取版本 json；缺失由调用方的 runtime-missing 日志覆盖，其余 IO 失败需留痕。
+fn read_version_json(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(json) => Some(json),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                logging::error(
+                    "instance",
+                    &format!("cannot read version json {}: {error}", path.display()),
+                );
+            }
             None
         }
-    });
-    let game_version = serde_json::from_str::<serde_json::Value>(&json)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("inheritsFrom")
-                .and_then(|version| version.as_str())
-                .map(str::to_owned)
-        })
-        .or_else(|| Some(version_id.to_owned()));
-    (loader, game_version)
+    }
+}
+
+/// 版本 id 看不出加载器时，退回到 json 里出现的包名判断。
+fn json_loader_tag(json: &str) -> Option<&'static str> {
+    if json.contains("net.fabricmc") {
+        Some("Fabric")
+    } else if json.contains("org.quiltmc") {
+        Some("Quilt")
+    } else if json.contains("net.neoforged") {
+        Some("NeoForge")
+    } else if json.contains("net.minecraftforge") {
+        Some("Forge")
+    } else {
+        None
+    }
+}
+
+/// 游戏版本优先取 inheritsFrom；json 损坏时退回版本 id，与解析不到时行为一致。
+fn json_game_version(json: &str, version_id: &str, path: &Path) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(value) => value
+            .get("inheritsFrom")
+            .and_then(|version| version.as_str())
+            .map(str::to_owned)
+            .or_else(|| Some(version_id.to_owned())),
+        Err(error) => {
+            logging::error(
+                "instance",
+                &format!("cannot parse version json {}: {error}", path.display()),
+            );
+            Some(version_id.to_owned())
+        }
+    }
+}
+
+/// 收集 instances/<id>/instance.json 管理的独立实例，并返回它们占用的版本 id；
+/// 旧版本收集时据此去重，避免同一运行时在列表里出现两次。
+fn collect_managed_instances(
+    dir: &Path,
+    entries: Vec<instance::Instance>,
+) -> (Vec<InstalledInstance>, std::collections::HashSet<String>) {
+    let mut instances = Vec::new();
+    let mut shadowed = std::collections::HashSet::new();
+    for entry in entries {
+        if !entry.runtime_installed {
+            logging::error(
+                "instance",
+                &format!("{}: runtime {} is missing", entry.record.id, entry.record.version_id),
+            );
+        }
+        shadowed.insert(entry.record.version_id.clone());
+        let (loader, game_version) = inspect_instance(dir, &entry.record.version_id);
+        instances.push(InstalledInstance {
+            id: entry.record.id.clone(),
+            name: entry.record.name.trim().to_owned(),
+            version_id: entry.record.version_id.clone(),
+            loader,
+            game_version,
+            managed: true,
+            record: Some(entry),
+        });
+    }
+    (instances, shadowed)
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.drain_messages(&ctx);
+        self.sync_background(&ctx);
+        self.render(ui);
+    }
+}
+
+impl App {
+    /// 消费后台线程投递的消息；同一帧内按到达顺序处理。
+    fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::Log(line) => self.log.push(line),
@@ -1097,419 +1677,85 @@ impl eframe::App for App {
                     }
                     Task::Launch => self.launching = false,
                 },
-                Message::TaskEvent(event) => match event {
-                    TaskEvent::Progress { id, progress } => {
-                        self.tasks.update_progress(id, progress);
-                    }
-                    TaskEvent::Done {
-                        id,
-                        ok,
-                        message,
-                        version_id,
-                    } => {
-                        self.tasks.finish(id, ok, message.clone());
-                        self.log.push(message);
-                        // 安装成功后创建独立实例；配置写回放在界面线程，
-                        // 避免后台安装线程覆盖尚未保存的设置。
-                        if let (true, Some(version)) = (ok, version_id) {
-                            let target = self
-                                .tasks
-                                .tasks()
-                                .iter()
-                                .find(|task| task.id == id)
-                                .map(|task| {
-                                    (
-                                        task.request.dir.clone(),
-                                        task.request.name.trim().to_owned(),
-                                        task.request.layout,
-                                    )
-                                });
-                            if let Some((dir, name, layout)) = target {
-                                match instance::create_for_version(
-                                    &dir, &version, &name, layout, "local",
-                                ) {
-                                    Ok(created) => {
-                                        logging::info(&format!(
-                                            "created instance {} ({:?}) for version {}",
-                                            created.id(),
-                                            created.record.layout,
-                                            version
-                                        ));
-                                        self.launch_version = created.id().to_owned();
-                                    }
-                                    Err(error) => {
-                                        logging::error("instance", &error.to_string());
-                                        self.log.push(tf(
-                                            "error.instance_create",
-                                            &[("error", error.to_string().as_str())],
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        self.scan_installed();
-                        self.tasks.dispatch();
-                    }
-                },
+                Message::TaskEvent(event) => self.handle_task_event(event),
                 Message::ModpackProgress(line) => self.modpack_progress = Some(line),
                 Message::ModProgress(line) => self.mod_progress = Some(line),
-                Message::ModpackDone { dir, result, instance: target } => {
-                    self.modpack_installing = false;
-                    self.modpack_progress = None;
-                    self.mod_installing = None;
-                    match result {
-                        Ok(report) => {
-                            let version = report.version_id.clone();
-                            logging::info(&format!(
-                                "installed modpack as version {} in {}",
-                                version,
-                                dir.display()
-                            ));
-                            if let Some((id, name, layout)) = target {
-                                let mut record =
-                                    instance::InstanceRecord::new(id, name, version.clone());
-                                record.source = "modpack".to_owned();
-                                record.layout = layout;
-                                if layout == InstanceLayout::Version {
-                                    record.game_dir = format!("versions/{version}");
-                                }
-                                match instance::create(
-                                    &dir,
-                                    record,
-                                    layout == InstanceLayout::Instance,
-                                ) {
-                                    Ok(created) => {
-                                        logging::info(&format!(
-                                            "created modpack instance {}",
-                                            created.id()
-                                        ));
-                                        self.launch_version = created.id().to_owned();
-                                    }
-                                    Err(error) => {
-                                        logging::error("instance", &error.to_string());
-                                        self.log.push(tf(
-                                            "error.instance_create",
-                                            &[("error", error.to_string().as_str())],
-                                        ));
-                                    }
-                                }
-                            }
-                            self.modpack_notice =
-                                Some(tf("modpack.installed", &[("version", version.as_str())]));
-                            self.log
-                                .push(tf("modpack.installed", &[("version", version.as_str())]));
-                            self.log.push(report.timings.summary());
-                            self.scan_installed();
-                        }
-                        Err(error) => {
-                            if let Some((id, _, _)) = target {
-                                let _ = instance::remove(&dir, &id);
-                            }
-                            logging::error("modpack", &error);
-                            let line =
-                                tf("error.modpack_failed", &[("error", error.as_str())]);
-                            self.modpack_error = Some(line.clone());
-                            self.log.push(line);
-                        }
-                    }
-                }
-                Message::DirPicked { target, path } => {
-                    self.dir_picking = false;
-                    match path {
-                        Some(path) => match target {
-                            DirPickTarget::NewDir => self.new_dir_path = path,
-                            DirPickTarget::Existing(index) => {
-                                let was_active =
-                                    self.config.active_index() == Some(index);
-                                if let Some(dir) = self.config.minecraft_dirs.get_mut(index) {
-                                    dir.path = path;
-                                }
-                                if was_active {
-                                    if let Some(path) = self
-                                        .config
-                                        .minecraft_dirs
-                                        .get(index)
-                                        .map(|dir| dir.path.trim().to_owned())
-                                    {
-                                        self.config.active_minecraft_dir = path;
-                                    }
-                                }
-                            }
-                            DirPickTarget::Switch => self.use_dir(&path),
-                            DirPickTarget::ServerDir => self.server_dir = path,
-                        },
-                        None => self.log.push(t("settings.browse_none").to_owned()),
-                    }
-                }
+                Message::ModpackDone {
+                    dir,
+                    result,
+                    instance: target,
+                } => self.handle_modpack_done(dir, result, target),
+                Message::DirPicked { target, path } => self.handle_dir_picked(target, path),
                 Message::Region(region) => self.region = region,
-                Message::OfflineAdded { name, result } => {
-                    self.offline_adding = false;
-                    match result {
-                        Ok(()) => {
-                            if self.offline_name.trim() == name.as_str() {
-                                self.offline_name.clear();
-                            }
-                            self.reload_accounts();
-                        }
-                        Err(error) => {
-                            logging::error("auth", &error.to_string());
-                            let detail = error.message();
-                            self.log.push(tf(
-                                "error.account_add",
-                                &[("error", detail.as_str())],
-                            ));
-                        }
-                    }
-                }
+                Message::OfflineAdded { name, result } => self.handle_offline_added(name, result),
                 Message::ServerProgress(line) => self.server_progress = Some(line),
-                Message::ServerInstalled(result) => {
-                    self.server_installing = false;
-                    self.server_progress = None;
-                    match result {
-                        Ok(def) => {
-                            let directory = def.dir.clone();
-                            match server::load() {
-                                Ok(mut list) => {
-                                    if let Err(error) = server::add(&mut list, def.clone()) {
-                                        logging::error("server", &error.to_string());
-                                        self.server_error = Some(error.to_string());
-                                    }
-                                    self.servers = list;
-                                    self.server_selected = self
-                                        .servers
-                                        .iter()
-                                        .position(|entry| entry.dir == directory);
-                                }
-                                Err(error) => {
-                                    logging::error("server", &error.to_string());
-                                    self.server_error = Some(error.to_string());
-                                }
-                            }
-                            let notice =
-                                tf("server.installed", &[("name", def.name.as_str())]);
-                            logging::info(&notice);
-                            self.server_notice = Some(notice.clone());
-                            self.log.push(notice);
-                        }
-                        Err(error) => {
-                            logging::error("server", &error);
-                            let line =
-                                tf("server.install_failed", &[("error", error.as_str())]);
-                            self.server_error = Some(line.clone());
-                            self.log.push(line);
-                        }
-                    }
-                }
+                Message::ServerInstalled(result) => self.handle_server_installed(result),
                 Message::ServerLine(line) => {
                     if self.server_console.len() >= 800 {
                         self.server_console.remove(0);
                     }
                     self.server_console.push(line);
                 }
-                Message::MapRendered { seq, result } => self.apply_map_render(&ctx, seq, result),
+                Message::MapRendered { seq, result } => self.apply_map_render(ctx, seq, result),
                 #[cfg(feature = "self-update")]
-                Message::UpdateChecked(result) => {
-                    self.update_state = match result {
-                        Ok(Some(release)) => UpdateState::Available(release),
-                        Ok(None) => UpdateState::UpToDate,
-                        Err(error) => {
-                            logging::error("update", &error);
-                            UpdateState::Failed(error)
-                        }
-                    };
-                }
+                Message::UpdateChecked(result) => self.handle_update_checked(result),
                 #[cfg(feature = "self-update")]
-                Message::UpdateInstalled(result) => {
-                    self.update_state = match result {
-                        Ok(version) => {
-                            logging::info(&format!("updated launcher to {version}"));
-                            UpdateState::Installed(version)
-                        }
-                        Err(error) => {
-                            logging::error("update", &error);
-                            UpdateState::Failed(error)
-                        }
-                    };
-                }
-                Message::Versions(result) => {
-                    self.versions_loading = false;
-                    match result {
-                        Ok(versions) => {
-                            install::store_versions(&versions);
-                            self.versions = versions;
-                            self.versions_error = None;
-                            if self.install_version.trim().is_empty() {
-                                if let Some(latest) =
-                                    self.versions.iter().find(|entry| entry.kind == "release")
-                                {
-                                    self.install_version = latest.id.clone();
-                                }
-                            }
-                            if self.server_version.trim().is_empty() {
-                                self.server_version = self.install_version.clone();
-                            }
-                        }
-                        Err(error) => self.versions_error = Some(error),
-                    }
-                }
-                Message::LoaderVersions { key, result } => match result {
-                    Ok(versions) => {
-                        if let Some(kind) = key.0.kind() {
-                            install::store_loader_versions(kind, &key.1, &versions);
-                        }
-                        if self.loader_versions_key.as_ref() == Some(&key) {
-                            self.loader_versions = versions;
-                            self.loader_versions_error = None;
-                            self.loader_versions_loading = false;
-                        }
-                    }
-                    Err(error) => {
-                        if self.loader_versions_key.as_ref() == Some(&key) {
-                            self.loader_versions_error = Some(error);
-                            self.loader_versions_loading = false;
-                        }
-                    }
-                },
-                Message::ModSearch { page, result } => {
-                    self.mod_searching = false;
-                    match result {
-                        Ok(result) => {
-                            self.mod_page = page;
-                            self.mod_results = result.hits;
-                            self.mod_total = result.total_hits;
-                            self.mod_error = None;
-                            self.cache_result_icons(&ctx);
-                        }
-                        Err(error) => self.mod_error = Some(error),
-                    }
-                }
+                Message::UpdateInstalled(result) => self.handle_update_installed(result),
+                Message::Versions(result) => self.handle_versions_loaded(result),
+                Message::LoaderVersions { key, result } => self.handle_loader_versions(key, result),
+                Message::ModSearch { page, result } => self.handle_mod_search(ctx, page, result),
                 Message::ModInstalled {
                     dir,
                     game_version,
                     loader,
                     kind,
                     result,
-                } => {
-                    self.mod_installing = None;
-                    self.mod_progress = None;
-                    match result {
-                        Ok(outcome) => {
-                            // 安装期间切换了类型或目录时，不再把记录写进当前视图
-                            let same_target = self.mod_kind == kind
-                                && self.installed_kind == Some(kind)
-                                && self.installed_mods_dir == dir.display().to_string();
-                            if same_target {
-                                for (index, installed) in outcome.installed.iter().enumerate() {
-                                    let old =
-                                        self.installed_mods.get(&installed.project_id).cloned();
-                                    // 旧清单用 slug 作键，重装后清掉指向同一个 jar 的旧记录
-                                    let duplicate = self
-                                        .installed_mods
-                                        .iter()
-                                        .find(|(key, record)| {
-                                            key.as_str() != installed.project_id.as_str()
-                                                && record.filename == installed.filename
-                                        })
-                                        .map(|(key, _)| key.clone());
-                                    if let Some(duplicate) = duplicate {
-                                        self.installed_mods.remove(&duplicate);
-                                    }
-                                    if let Some(old) = &old {
-                                        if old.filename != installed.filename {
-                                            let _ = std::fs::remove_file(dir.join(&old.filename));
-                                        }
-                                    }
-                                    // 用户主动安装的项目不再算作自动前置
-                                    let auto = if index == 0 {
-                                        false
-                                    } else {
-                                        old.map(|record| record.auto).unwrap_or(true)
-                                    };
-                                    self.installed_mods.insert(
-                                        installed.project_id.clone(),
-                                        ModRecord {
-                                            filename: installed.filename.clone(),
-                                            version_id: installed.version_id.clone(),
-                                            version_number: installed.version_number.clone(),
-                                            game_version: game_version.clone(),
-                                            loader: loader.clone(),
-                                            auto,
-                                            dependencies: installed.dependencies.clone(),
-                                        },
-                                    );
-                                    self.mod_updates.remove(&installed.project_id);
-                                }
-                                self.save_installed_mods(&dir, kind);
-                            }
-                            let root_name = outcome
-                                .root()
-                                .map(|installed| installed.filename.as_str())
-                                .unwrap_or_else(|| t("content.generic"));
-                            let dependencies = outcome.installed.len().saturating_sub(1);
-                            let directory = dir.display().to_string();
-                            let mut notice = tf(
-                                "install.installed_into",
-                                &[("name", root_name), ("dir", directory.as_str())],
-                            );
-                            if dependencies > 0 {
-                                let dependencies = dependencies.to_string();
-                                notice.push_str(&tf(
-                                    "content.dependencies_suffix",
-                                    &[("count", dependencies.as_str())],
-                                ));
-                            }
-                            if !outcome.skipped.is_empty() {
-                                let skipped = outcome.skipped.join(", ");
-                                notice.push_str(&tf(
-                                    "content.missing_dependencies_suffix",
-                                    &[("list", skipped.as_str())],
-                                ));
-                            }
-                            self.mod_notice = Some(notice);
-                            logging::info(&format!(
-                                "installed {} file(s) into {}",
-                                outcome.installed.len(),
-                                dir.display()
-                            ));
-                        }
-                        Err(error) => self.mod_error = Some(error),
-                    }
-                }
+                } => self.handle_mod_installed(dir, game_version, loader, kind, result),
                 Message::JavaVersions(runtimes) => {
                     self.java_versions = runtimes;
                     self.java_scanning = false;
                     self.persist_java();
                 }
-                Message::ModUpdates { dir, updates } => {
-                    if dir.display().to_string() == self.installed_mods_dir {
-                        self.mod_updates = updates
-                            .into_iter()
-                            .filter(|(key, (latest, _))| {
-                                self.installed_mods
-                                    .get(key)
-                                    .map_or(false, |record| &record.version_id != latest)
-                            })
-                            .collect();
-                    }
-                }
+                Message::ModUpdates { dir, updates } => self.handle_mod_updates(dir, updates),
             }
         }
 
         if !self.versions_requested {
             self.versions_requested = true;
-            self.reload_versions(&ctx);
+            self.reload_versions(ctx);
         }
+    }
 
-        self.request_region(&ctx);
-        self.poll_server_runtime(&ctx);
+    /// 每帧主动推进的后台任务与目录切换检测。
+    fn sync_background(&mut self, ctx: &egui::Context) {
+        self.request_region(ctx);
+        self.poll_server_runtime(ctx);
 
         let current_dir = self.minecraft_dir().display().to_string();
         if current_dir != self.installed_dir {
             self.scan_installed();
         }
+    }
 
+    /// 账号栏、日志面板与页面主体。
+    fn render(&mut self, ui: &mut egui::Ui) {
         self.accounts_panel(ui);
+        self.render_log_panel(ui);
 
+        egui::CentralPanel::default().show(ui, |ui| {
+            paint_contour_background(ui.painter(), ui.max_rect(), ui.visuals());
+            self.page_tabs(ui);
+            ui.separator();
+            match self.page {
+                Page::Install => self.install_page(ui),
+                Page::Launch => self.launch_page(ui),
+                Page::Settings => self.settings_page(ui),
+            }
+        });
+    }
+
+    /// 底部日志面板。
+    fn render_log_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("log")
             .resizable(true)
             .default_size(120.0)
@@ -1524,16 +1770,5 @@ impl eframe::App for App {
                         }
                     });
             });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            paint_contour_background(ui.painter(), ui.max_rect(), ui.visuals());
-            self.page_tabs(ui);
-            ui.separator();
-            match self.page {
-                Page::Install => self.install_page(ui),
-                Page::Launch => self.launch_page(ui),
-                Page::Settings => self.settings_page(ui),
-            }
-        });
     }
 }

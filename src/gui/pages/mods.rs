@@ -11,11 +11,11 @@ use crate::core::instance::{self, InstanceLayout};
 use crate::core::i18n::{t, tf};
 use crate::core::logging;
 use crate::core::modpack::{self, InstallOptions, PackProgress};
-use crate::core::modrinth::{self, ModSearchRequest, ProjectType};
+use crate::core::modrinth::{self, ModSearchHit, ModSearchRequest, ProjectType};
 use crate::gui::app::{
-    App, MOD_MANIFEST_FILE, Message, ModAction, ModRecord,
+    App, InstalledInstance, MOD_MANIFEST_FILE, Message, ModAction, ModRecord,
 };
-use crate::gui::components::buttons::mod_result;
+use crate::gui::components::buttons::{mod_result, ModResultArgs};
 
 impl App {
     pub(crate) fn mods_page(&mut self, ui: &mut egui::Ui) {
@@ -25,164 +25,182 @@ impl App {
             .num_columns(2)
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
-                ui.label(t("content.type"));
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(can_switch_type, |ui| {
-                        for kind in [
-                            ProjectType::Mod,
-                            ProjectType::ResourcePack,
-                            ProjectType::ShaderPack,
-                            ProjectType::DataPack,
-                            ProjectType::Modpack,
-                        ] {
-                            if ui
-                                .selectable_value(&mut self.mod_kind, kind, content_label(kind))
-                                .changed()
-                            {
-                                self.mod_page = 1;
-                                self.mod_results.clear();
-                                self.mod_total = 0;
-                                self.mod_updates.clear();
-                                self.installed_mods.clear();
-                                self.installed_mods_dir = String::new();
-                                self.installed_kind = None;
-                            }
-                        }
-                    });
-                });
-                ui.end_row();
-
-                ui.label(t("content.query"));
-                ui.horizontal(|ui| {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.mod_query)
-                            .id_salt("mod_query")
-                            .hint_text(t("content.query_hint"))
-                            .desired_width(220.0),
-                    );
-                    let submitted = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if ui
-                        .add_enabled(!self.mod_searching, egui::Button::new(t("common.search")))
-                        .clicked()
-                        || submitted
-                    {
-                        self.start_mod_search(ui.ctx());
-                    }
-                    if self.mod_searching {
-                        ui.add(egui::widgets::Spinner::new().size(14.0));
-                    }
-                });
-                ui.end_row();
-
-                ui.label(t("content.minecraft"));
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.mod_minecraft_version)
-                            .id_salt("mod_minecraft_version")
-                            .hint_text(t("common.any_lower"))
-                            .desired_width(100.0),
-                    );
-                    if self.mod_kind == ProjectType::Mod || self.mod_kind == ProjectType::Modpack {
-                        ui.label(t("install.loader"));
-                        egui::ComboBox::from_id_salt("mod_loader")
-                            .width(110.0)
-                            .selected_text(
-                                self.mod_loader.map(loader_label).unwrap_or(t("common.any")),
-                            )
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.mod_loader, None, t("common.any"));
-                                for kind in [
-                                    LoaderKind::Fabric,
-                                    LoaderKind::Quilt,
-                                    LoaderKind::Forge,
-                                    LoaderKind::NeoForge,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.mod_loader,
-                                        Some(kind),
-                                        loader_label(kind),
-                                    );
-                                }
-                            });
-                    }
-                    if self.mod_kind == ProjectType::DataPack {
-                        ui.label(t("content.world"));
-                        let selected = if self.mod_datapack_world.is_empty() {
-                            t("common.pick").to_owned()
-                        } else {
-                            self.mod_datapack_world.clone()
-                        };
-                        egui::ComboBox::from_id_salt("datapack_world")
-                            .width(160.0)
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                if self.datapack_worlds.is_empty() {
-                                    ui.label(t("content.world_none"));
-                                }
-                                for world in &self.datapack_worlds {
-                                    ui.selectable_value(
-                                        &mut self.mod_datapack_world,
-                                        world.clone(),
-                                        world,
-                                    );
-                                }
-                            });
-                    }
-                    if !self.installed.is_empty() && self.mod_kind != ProjectType::Modpack {
-                        ui.label(t("content.from_instance"));
-                        let mut picked: Option<(String, Option<String>, Option<&'static str>)> = None;
-                        egui::ComboBox::from_id_salt("mod_instance")
-                            .width(220.0)
-                            .selected_text(
-                                self.mod_instance_id.as_deref().unwrap_or(t("common.pick")),
-                            )
-                            .show_ui(ui, |ui| {
-                                for instance in &self.installed {
-                                    let name = if instance.managed {
-                                        format!("{}  ({})", instance.selection_label(), instance.version_id)
-                                    } else {
-                                        instance.selection_label()
-                                    };
-                                    let label = match (instance.loader, &instance.game_version) {
-                                        (Some(tag), Some(version)) => {
-                                            format!("{name}  · {tag} {version}")
-                                        }
-                                        (Some(tag), None) => format!("{name}  · {tag}"),
-                                        (None, Some(version)) => {
-                                            format!("{name}  · {version}")
-                                        }
-                                        (None, None) => name,
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            self.mod_instance_id.as_deref()
-                                                == Some(instance.id.as_str()),
-                                            label,
-                                        )
-                                        .clicked()
-                                    {
-                                        picked = Some((
-                                            instance.id.clone(),
-                                            instance.game_version.clone(),
-                                            instance.loader,
-                                        ));
-                                    }
-                                }
-                            });
-                        if let Some((id, version, tag)) = picked {
-                            self.mod_instance_id = Some(id);
-                            if let Some(version) = version {
-                                self.mod_minecraft_version = version;
-                            }
-                            if let Some(tag) = tag {
-                                self.mod_loader = loader_kind(tag);
-                            }
-                        }
-                    }
-                });
-                ui.end_row();
+                self.mods_type_row(ui, can_switch_type);
+                self.mods_query_row(ui);
+                self.mods_version_row(ui);
             });
+        self.mods_status_lines(ui);
+        let game_dir = self.game_dir();
+        let target_dir = self.content_dir(self.mod_kind);
+        if self.mod_kind == ProjectType::Modpack {
+            self.modpack_form(ui);
+        } else {
+            self.mods_content_area(ui, &game_dir, &target_dir);
+        }
+        if self.mod_results.is_empty() {
+            self.mods_empty_hint(ui);
+        } else {
+            self.mods_results_area(ui, &target_dir);
+        }
+    }
+
+    /// 内容类型切换行；切换后清空结果与已安装缓存，避免旧类型的状态混入新类型。
+    fn mods_type_row(&mut self, ui: &mut egui::Ui, can_switch_type: bool) {
+        ui.label(t("content.type"));
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(can_switch_type, |ui| {
+                for kind in [
+                    ProjectType::Mod,
+                    ProjectType::ResourcePack,
+                    ProjectType::ShaderPack,
+                    ProjectType::DataPack,
+                    ProjectType::Modpack,
+                ] {
+                    if ui
+                        .selectable_value(&mut self.mod_kind, kind, content_label(kind))
+                        .changed()
+                    {
+                        self.mod_page = 1;
+                        self.mod_results.clear();
+                        self.mod_total = 0;
+                        self.mod_updates.clear();
+                        self.installed_mods.clear();
+                        self.installed_mods_dir = String::new();
+                        self.installed_kind = None;
+                    }
+                }
+            });
+        });
+        ui.end_row();
+    }
+
+    /// 关键词搜索行：回车与按钮共用同一提交条件。
+    fn mods_query_row(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("content.query"));
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.mod_query)
+                    .id_salt("mod_query")
+                    .hint_text(t("content.query_hint"))
+                    .desired_width(220.0),
+            );
+            let submitted = response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui
+                .add_enabled(!self.mod_searching, egui::Button::new(t("common.search")))
+                .clicked()
+                || submitted
+            {
+                self.start_mod_search(ui.ctx());
+            }
+            if self.mod_searching {
+                ui.add(egui::widgets::Spinner::new().size(14.0));
+            }
+        });
+        ui.end_row();
+    }
+
+    /// 版本与上下文筛选行：加载器、数据包世界、来源实例按当前类型条件显示。
+    fn mods_version_row(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("content.minecraft"));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mod_minecraft_version)
+                    .id_salt("mod_minecraft_version")
+                    .hint_text(t("common.any_lower"))
+                    .desired_width(100.0),
+            );
+            if self.mod_kind == ProjectType::Mod || self.mod_kind == ProjectType::Modpack {
+                self.mods_loader_combo(ui);
+            }
+            if self.mod_kind == ProjectType::DataPack {
+                self.mods_datapack_world_combo(ui);
+            }
+            if !self.installed.is_empty() && self.mod_kind != ProjectType::Modpack {
+                self.mods_instance_combo(ui);
+            }
+        });
+        ui.end_row();
+    }
+
+    fn mods_loader_combo(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("install.loader"));
+        egui::ComboBox::from_id_salt("mod_loader")
+            .width(110.0)
+            .selected_text(self.mod_loader.map(loader_label).unwrap_or(t("common.any")))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.mod_loader, None, t("common.any"));
+                for kind in [
+                    LoaderKind::Fabric,
+                    LoaderKind::Quilt,
+                    LoaderKind::Forge,
+                    LoaderKind::NeoForge,
+                ] {
+                    ui.selectable_value(&mut self.mod_loader, Some(kind), loader_label(kind));
+                }
+            });
+    }
+
+    fn mods_datapack_world_combo(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("content.world"));
+        let selected = if self.mod_datapack_world.is_empty() {
+            t("common.pick").to_owned()
+        } else {
+            self.mod_datapack_world.clone()
+        };
+        egui::ComboBox::from_id_salt("datapack_world")
+            .width(160.0)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                if self.datapack_worlds.is_empty() {
+                    ui.label(t("content.world_none"));
+                }
+                for world in &self.datapack_worlds {
+                    ui.selectable_value(&mut self.mod_datapack_world, world.clone(), world);
+                }
+            });
+    }
+
+    /// 来源实例下拉：选中后同步版本与加载器筛选条件。
+    fn mods_instance_combo(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("content.from_instance"));
+        let mut picked: Option<(String, Option<String>, Option<&'static str>)> = None;
+        egui::ComboBox::from_id_salt("mod_instance")
+            .width(220.0)
+            .selected_text(self.mod_instance_id.as_deref().unwrap_or(t("common.pick")))
+            .show_ui(ui, |ui| {
+                for instance in &self.installed {
+                    let label = instance_option_label(instance);
+                    if ui
+                        .selectable_label(
+                            self.mod_instance_id.as_deref()
+                                == Some(instance.id.as_str()),
+                            label,
+                        )
+                        .clicked()
+                    {
+                        picked = Some((
+                            instance.id.clone(),
+                            instance.game_version.clone(),
+                            instance.loader,
+                        ));
+                    }
+                }
+            });
+        // 先记录选中项再写回 self，避免下拉闭包持有 self 借用期间修改字段
+        if let Some((id, version, tag)) = picked {
+            self.mod_instance_id = Some(id);
+            if let Some(version) = version {
+                self.mod_minecraft_version = version;
+            }
+            if let Some(tag) = tag {
+                self.mod_loader = loader_kind(tag);
+            }
+        }
+    }
+
+    /// 搜索错误、操作提示与下载进度，固定在筛选区下方展示。
+    fn mods_status_lines(&self, ui: &mut egui::Ui) {
         if let Some(error) = &self.mod_error {
             ui.label(tf("error.prefix", &[("message", error.as_str())]));
         }
@@ -192,213 +210,267 @@ impl App {
         if let Some(progress) = &self.mod_progress {
             ui.label(egui::RichText::new(progress).weak());
         }
-        let game_dir = self.game_dir();
-        let target_dir = self.content_dir(self.mod_kind);
-        if self.mod_kind == ProjectType::Modpack {
-            self.modpack_form(ui);
+    }
+
+    /// 非整合包内容区：按需刷新世界列表与已安装清单，并展示当前下载目标目录。
+    fn mods_content_area(&mut self, ui: &mut egui::Ui, game_dir: &Path, target_dir: &Path) {
+        if self.mod_kind == ProjectType::DataPack
+            && self.datapack_worlds_dir != game_dir.display().to_string()
+        {
+            self.scan_worlds(game_dir);
+        }
+        if self.installed_mods_dir != target_dir.display().to_string()
+            || self.installed_kind != Some(self.mod_kind)
+        {
+            self.load_installed_mods(target_dir, self.mod_kind);
+            self.start_update_check(ui.ctx(), target_dir, self.mod_kind);
+        }
+        let isolated_suffix = if self.mods_isolate() {
+            t("content.isolated_suffix")
         } else {
-            if self.mod_kind == ProjectType::DataPack
-                && self.datapack_worlds_dir != game_dir.display().to_string()
-            {
-                self.scan_worlds(&game_dir);
+            ""
+        };
+        let target = target_dir.display().to_string();
+        ui.label(
+            egui::RichText::new(tf(
+                "content.target",
+                &[("dir", target.as_str()), ("suffix", isolated_suffix)],
+            ))
+                .weak()
+                .small(),
+        );
+    }
+
+    fn mods_empty_hint(&self, ui: &mut egui::Ui) {
+        if !self.mod_searching && self.mod_error.is_none() {
+            ui.label(t("content.search_hint"));
+        }
+    }
+
+    /// 结果列表区：头部统计、就绪提示、可滚动卡片列表与分页。
+    fn mods_results_area(&mut self, ui: &mut egui::Ui, target_dir: &Path) {
+        self.mods_results_header(ui);
+        let target_ready = self.mods_target_ready();
+        let world_ready = self.mods_world_ready();
+        let needs_loader = self.mod_kind == ProjectType::Mod;
+        let filters_ready = target_ready
+            && world_ready
+            && !self.mod_minecraft_version.trim().is_empty()
+            && (!needs_loader || self.mod_loader.is_some());
+        self.mods_readiness_hint(ui, target_ready, world_ready, needs_loader, filters_ready);
+        let mut pending: Option<(ModAction, String, Option<String>)> = None;
+        // 给底部分页控件留出空间，避免滚动区占满高度把按钮挤出可视区域
+        let pager_height = 40.0;
+        let list_height = (ui.available_height() - pager_height).max(80.0);
+        let kind = self.mod_kind;
+        egui::ScrollArea::vertical()
+            .id_salt("mod_results")
+            .max_height(list_height)
+            .show(ui, |ui| {
+                for hit in &self.mod_results {
+                    if let Some(row) =
+                        self.mods_result_row(ui, hit, kind, target_ready, filters_ready)
+                    {
+                        pending = Some(row);
+                    }
+                }
+            });
+        self.mods_apply_pending(pending, target_dir, ui.ctx());
+        self.mods_pager(ui);
+    }
+
+    fn mods_results_header(&self, ui: &mut egui::Ui) {
+        let total = self.mod_total.to_string();
+        let shown = self.mod_results.len().to_string();
+        ui.horizontal(|ui| {
+            ui.label(tf(
+                "content.results_showing",
+                &[("total", total.as_str()), ("shown", shown.as_str())],
+            ));
+            if ui.small_button(t("content.reload_icons")).clicked() {
+                ui.ctx().forget_all_images();
             }
-            if self.installed_mods_dir != target_dir.display().to_string()
-                || self.installed_kind != Some(self.mod_kind)
-            {
-                self.load_installed_mods(&target_dir, self.mod_kind);
-                self.start_update_check(ui.ctx(), &target_dir, self.mod_kind);
-            }
-            let isolated_suffix = if self.mods_isolate() {
-                t("content.isolated_suffix")
-            } else {
-                ""
-            };
-            let target = target_dir.display().to_string();
+        });
+    }
+
+    /// 下载目标是否已确定：整合包总是新建实例，隔离模式的内容需要已选实例。
+    fn mods_target_ready(&self) -> bool {
+        self.mod_kind == ProjectType::Modpack
+            || !self.mods_isolate()
+            || self.mods_target_instance().is_some()
+    }
+
+    /// 数据包必须先选定目标世界。
+    fn mods_world_ready(&self) -> bool {
+        self.mod_kind != ProjectType::DataPack || !self.mod_datapack_world.trim().is_empty()
+    }
+
+    /// 按缺失的前置条件给出单条提示，优先级：目标目录 > 世界 > 版本/加载器。
+    fn mods_readiness_hint(
+        &self,
+        ui: &mut egui::Ui,
+        target_ready: bool,
+        world_ready: bool,
+        needs_loader: bool,
+        filters_ready: bool,
+    ) {
+        if !target_ready {
             ui.label(
-                egui::RichText::new(tf(
-                    "content.target",
-                    &[("dir", target.as_str()), ("suffix", isolated_suffix)],
-                ))
+                egui::RichText::new(t("content.need_instance_for_content"))
                     .weak()
                     .small(),
             );
+        } else if !world_ready {
+            ui.label(
+                egui::RichText::new(t("content.pick_world"))
+                    .weak()
+                    .small(),
+            );
+        } else if !filters_ready {
+            let hint = if needs_loader {
+                t("content.need_version_loader")
+            } else {
+                t("content.need_version")
+            };
+            ui.label(egui::RichText::new(hint).weak().small());
         }
-        if self.mod_results.is_empty() {
-            if !self.mod_searching && self.mod_error.is_none() {
-                ui.label(t("content.search_hint"));
-            }
+    }
+
+    /// 渲染单条结果卡片，返回用户动作及处理所需的键。
+    fn mods_result_row(
+        &self,
+        ui: &mut egui::Ui,
+        hit: &ModSearchHit,
+        kind: ProjectType,
+        target_ready: bool,
+        filters_ready: bool,
+    ) -> Option<(ModAction, String, Option<String>)> {
+        let project_id = if hit.project_id.trim().is_empty() {
+            hit.slug.clone()
         } else {
-            ui.horizontal(|ui| {
-                let total = self.mod_total.to_string();
-                let shown = self.mod_results.len().to_string();
-                ui.label(tf(
-                    "content.results_showing",
-                    &[("total", total.as_str()), ("shown", shown.as_str())],
-                ));
-                if ui.small_button(t("content.reload_icons")).clicked() {
-                    ui.ctx().forget_all_images();
+            hit.project_id.clone()
+        };
+        // 清单键可能是项目 id 或 slug，两种都要匹配才能正确显示已安装状态
+        let installed_key = if self.installed_mods.contains_key(&project_id) {
+            Some(project_id.clone())
+        } else if self.installed_mods.contains_key(&hit.slug) {
+            Some(hit.slug.clone())
+        } else {
+            None
+        };
+        let installed_version = installed_key
+            .as_ref()
+            .and_then(|key| self.installed_mods.get(key))
+            .map(|record| record.version_number.as_str());
+        let update_number = installed_key
+            .as_ref()
+            .and_then(|key| self.mod_updates.get(key))
+            .map(|(_, number)| number.as_str());
+        let args = ModResultArgs {
+            kind,
+            target_ready,
+            filters_ready,
+            actions_enabled: self.mod_installing.is_none(),
+            installing: self.mod_installing.as_deref() == Some(project_id.as_str()),
+            installed_version,
+            update_number,
+        };
+        let action = mod_result(ui, hit, &args)?;
+        Some((action, project_id, installed_key))
+    }
+
+    /// 在列表渲染结束后统一执行动作，避免遍历 `mod_results` 时可变借用 self。
+    fn mods_apply_pending(
+        &mut self,
+        pending: Option<(ModAction, String, Option<String>)>,
+        target_dir: &Path,
+        ctx: &egui::Context,
+    ) {
+        let Some((action, project_id, key)) = pending else {
+            return;
+        };
+        match action {
+            ModAction::Uninstall => {
+                if let Some(key) = key {
+                    self.uninstall_mod(&key, target_dir, self.mod_kind);
                 }
-            });
-            let target_ready = self.mod_kind == ProjectType::Modpack
-                || !self.mods_isolate()
-                || self.mods_target_instance().is_some();
-            let world_ready = self.mod_kind != ProjectType::DataPack
-                || !self.mod_datapack_world.trim().is_empty();
-            let needs_loader = self.mod_kind == ProjectType::Mod;
-            let filters_ready = target_ready
-                && world_ready
-                && !self.mod_minecraft_version.trim().is_empty()
-                && (!needs_loader || self.mod_loader.is_some());
-            if !target_ready {
-                ui.label(
-                    egui::RichText::new(t("content.need_instance_for_content"))
-                        .weak()
-                        .small(),
-                );
-            } else if !world_ready {
-                ui.label(
-                    egui::RichText::new(t("content.pick_world"))
-                        .weak()
-                        .small(),
-                );
-            } else if !filters_ready {
-                let hint = if needs_loader {
-                    t("content.need_version_loader")
-                } else {
-                    t("content.need_version")
+            }
+            ModAction::Install => {
+                let (game_version, loader) = self.mod_install_params();
+                self.start_mod_install(project_id, game_version, loader, self.mod_kind, ctx);
+            }
+            ModAction::Reinstall | ModAction::Update => {
+                let Some((game_version, loader)) = self.mod_reinstall_params(key.as_deref())
+                else {
+                    return;
                 };
-                ui.label(egui::RichText::new(hint).weak().small());
+                self.start_mod_install(project_id, game_version, loader, self.mod_kind, ctx);
             }
-            let mut pending: Option<(ModAction, String, Option<String>)> = None;
-            // 给底部分页控件留出空间，避免滚动区占满高度把按钮挤出可视区域
-            let pager_height = 40.0;
-            let list_height = (ui.available_height() - pager_height).max(80.0);
-            egui::ScrollArea::vertical()
-                .id_salt("mod_results")
-                .max_height(list_height)
-                .show(ui, |ui| {
-                    for hit in &self.mod_results {
-                        let project_id = if hit.project_id.trim().is_empty() {
-                            hit.slug.clone()
-                        } else {
-                            hit.project_id.clone()
-                        };
-                        let installed_key = if self.installed_mods.contains_key(&project_id) {
-                            Some(project_id.clone())
-                        } else if self.installed_mods.contains_key(&hit.slug) {
-                            Some(hit.slug.clone())
-                        } else {
-                            None
-                        };
-                        let installed_version = installed_key
-                            .as_ref()
-                            .and_then(|key| self.installed_mods.get(key))
-                            .map(|record| record.version_number.as_str());
-                        let update_number = installed_key
-                            .as_ref()
-                            .and_then(|key| self.mod_updates.get(key))
-                            .map(|(_, number)| number.as_str());
-                        let installing_this =
-                            self.mod_installing.as_deref() == Some(project_id.as_str());
-                        let actions_enabled = self.mod_installing.is_none();
-                        if let Some(action) = mod_result(
-                            ui,
-                            hit,
-                            self.mod_kind,
-                            target_ready,
-                            filters_ready,
-                            actions_enabled,
-                            installing_this,
-                            installed_version,
-                            update_number,
-                        ) {
-                            pending = Some((action, project_id, installed_key));
-                        }
-                    }
-                });
-            if let Some((action, project_id, key)) = pending {
-                match action {
-                    ModAction::Uninstall => {
-                        if let Some(key) = key {
-                            self.uninstall_mod(&key, &target_dir, self.mod_kind);
-                        }
-                    }
-                    ModAction::Install => {
-                        let game_version = self.mod_minecraft_version.trim().to_owned();
-                        let loader = if self.mod_kind == ProjectType::Mod
-                            || self.mod_kind == ProjectType::Modpack
-                        {
-                            self.mod_loader
-                                .map(|loader| loader_slug(loader).to_owned())
-                        } else {
-                            None
-                        };
-                        self.start_mod_install(
-                            project_id,
-                            game_version,
-                            loader,
-                            self.mod_kind,
-                            ui.ctx(),
-                        );
-                    }
-                    ModAction::Reinstall | ModAction::Update => {
-                        let record = key.and_then(|key| self.installed_mods.get(&key).cloned());
-                        if let Some(record) = record {
-                            // 旧清单没有记录版本与加载器，回退到当前筛选条件
-                            let game_version = if record.game_version.trim().is_empty() {
-                                self.mod_minecraft_version.trim().to_owned()
-                            } else {
-                                record.game_version.clone()
-                            };
-                            let loader = if self.mod_kind == ProjectType::Mod {
-                                let loader = if record.loader.trim().is_empty() {
-                                    self.mod_loader
-                                        .map(|kind| loader_slug(kind).to_owned())
-                                        .unwrap_or_default()
-                                } else {
-                                    record.loader.clone()
-                                };
-                                Some(loader)
-                            } else {
-                                None
-                            };
-                            self.start_mod_install(
-                                project_id,
-                                game_version,
-                                loader,
-                                self.mod_kind,
-                                ui.ctx(),
-                            );
-                        }
-                    }
-                }
-            }
-            let page_size = u64::from(modrinth::PAGE_SIZE);
-            let total_pages = self.mod_total.div_ceil(page_size).max(1) as u32;
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        self.mod_page > 1 && !self.mod_searching,
-                        egui::Button::new(t("common.previous")),
-                    )
-                    .clicked()
-                {
-                    self.goto_mod_page(self.mod_page - 1, ui.ctx());
-                }
-                let page = self.mod_page.to_string();
-                let pages = total_pages.to_string();
-                ui.label(tf("content.page", &[("page", page.as_str()), ("pages", pages.as_str())]));
-                if ui
-                    .add_enabled(
-                        self.mod_page < total_pages && !self.mod_searching,
-                        egui::Button::new(t("common.next")),
-                    )
-                    .clicked()
-                {
-                    self.goto_mod_page(self.mod_page + 1, ui.ctx());
-                }
-            });
         }
+    }
+
+    /// 新安装按当前筛选条件提交版本与加载器。
+    fn mod_install_params(&self) -> (String, Option<String>) {
+        let game_version = self.mod_minecraft_version.trim().to_owned();
+        let loader = if self.mod_kind == ProjectType::Mod || self.mod_kind == ProjectType::Modpack {
+            self.mod_loader
+                .map(|loader| loader_slug(loader).to_owned())
+        } else {
+            None
+        };
+        (game_version, loader)
+    }
+
+    /// 重装/更新优先采用清单记录的版本与加载器；旧清单缺字段时回退当前筛选条件。
+    fn mod_reinstall_params(&self, key: Option<&str>) -> Option<(String, Option<String>)> {
+        let record = key.and_then(|key| self.installed_mods.get(key).cloned())?;
+        // 旧清单没有记录版本与加载器，回退到当前筛选条件
+        let game_version = if record.game_version.trim().is_empty() {
+            self.mod_minecraft_version.trim().to_owned()
+        } else {
+            record.game_version.clone()
+        };
+        let loader = if self.mod_kind == ProjectType::Mod {
+            let loader = if record.loader.trim().is_empty() {
+                self.mod_loader
+                    .map(|kind| loader_slug(kind).to_owned())
+                    .unwrap_or_default()
+            } else {
+                record.loader.clone()
+            };
+            Some(loader)
+        } else {
+            None
+        };
+        Some((game_version, loader))
+    }
+
+    fn mods_pager(&mut self, ui: &mut egui::Ui) {
+        let page_size = u64::from(modrinth::PAGE_SIZE);
+        let total_pages = self.mod_total.div_ceil(page_size).max(1) as u32;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.mod_page > 1 && !self.mod_searching,
+                    egui::Button::new(t("common.previous")),
+                )
+                .clicked()
+            {
+                self.goto_mod_page(self.mod_page - 1, ui.ctx());
+            }
+            let page = self.mod_page.to_string();
+            let pages = total_pages.to_string();
+            ui.label(tf("content.page", &[("page", page.as_str()), ("pages", pages.as_str())]));
+            if ui
+                .add_enabled(
+                    self.mod_page < total_pages && !self.mod_searching,
+                    egui::Button::new(t("common.next")),
+                )
+                .clicked()
+            {
+                self.goto_mod_page(self.mod_page + 1, ui.ctx());
+            }
+        });
     }
 
     /// The instance whose mods directory should receive downloads when isolation is on.
@@ -443,18 +515,9 @@ impl App {
     /// Scan `saves/` for worlds that can receive data packs.
     pub(crate) fn scan_worlds(&mut self, game_dir: &Path) {
         self.datapack_worlds_dir = game_dir.display().to_string();
-        self.datapack_worlds.clear();
-        if let Ok(entries) = std::fs::read_dir(game_dir.join("saves")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() && path.join("level.dat").is_file() {
-                    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                        self.datapack_worlds.push(name.to_owned());
-                    }
-                }
-            }
-        }
-        self.datapack_worlds.sort();
+        let mut worlds = list_worlds(&game_dir.join("saves"));
+        worlds.sort();
+        self.datapack_worlds = worlds;
         if !self
             .datapack_worlds
             .iter()
@@ -477,32 +540,47 @@ impl App {
         self.installed_kind = Some(kind);
         self.installed_mods.clear();
         self.mod_updates.clear();
-        let Ok(text) = std::fs::read_to_string(dir.join(Self::manifest_file(kind))) else {
+        let path = dir.join(Self::manifest_file(kind));
+        let Some(text) = read_manifest(&path) else {
             return;
         };
-        if let Ok(manifest) = serde_json::from_str::<HashMap<String, ModRecord>>(&text) {
-            self.installed_mods.extend(
-                manifest
-                    .into_iter()
-                    .filter(|(_, record)| dir.join(&record.filename).is_file()),
-            );
-            return;
+        self.parse_manifest(&text, dir, &path, kind);
+    }
+
+    /// 解析清单文本：先按新格式读取，失败后对 Mod 清单尝试兼容旧格式。
+    fn parse_manifest(&mut self, text: &str, dir: &Path, path: &Path, kind: ProjectType) {
+        match serde_json::from_str::<HashMap<String, ModRecord>>(text) {
+            Ok(manifest) => {
+                self.installed_mods.extend(
+                    manifest
+                        .into_iter()
+                        .filter(|(_, record)| dir.join(&record.filename).is_file()),
+                );
+            }
+            // 非 Mod 清单只会以新格式写出，解析失败说明文件已损坏
+            Err(error) if kind != ProjectType::Mod => {
+                logging::error("content", &format!("{}: {error}", path.display()));
+            }
+            Err(_) => self.import_legacy_manifest(text, dir, path),
         }
-        if kind != ProjectType::Mod {
+    }
+
+    /// 旧清单只记录了 slug -> 文件名，读进来至少还能显示为已安装。
+    fn import_legacy_manifest(&mut self, text: &str, dir: &Path, path: &Path) {
+        let Ok(legacy) = serde_json::from_str::<HashMap<String, String>>(text) else {
+            // 两种格式都解析失败说明清单损坏，记录下来便于排查
+            logging::error("content", &format!("failed to parse manifest: {}", path.display()));
             return;
-        }
-        // 旧清单只记录了 slug -> 文件名，读进来至少还能显示为已安装
-        if let Ok(legacy) = serde_json::from_str::<HashMap<String, String>>(&text) {
-            for (key, filename) in legacy {
-                if dir.join(&filename).is_file() {
-                    self.installed_mods.insert(
-                        key,
-                        ModRecord {
-                            filename,
-                            ..Default::default()
-                        },
-                    );
-                }
+        };
+        for (key, filename) in legacy {
+            if dir.join(&filename).is_file() {
+                self.installed_mods.insert(
+                    key,
+                    ModRecord {
+                        filename,
+                        ..Default::default()
+                    },
+                );
             }
         }
     }
@@ -596,7 +674,10 @@ impl App {
             }
             self.installed_mods.remove(key);
             self.mod_updates.remove(key);
-            if std::fs::remove_file(dir.join(&record.filename)).is_ok() {
+            // 删除失败的前置文件仍在目录里，记录下来便于排查残留
+            if let Err(error) = std::fs::remove_file(dir.join(&record.filename)) {
+                logging::error("content", &error.to_string());
+            } else {
                 removed += 1;
             }
             removed += self.remove_unused_dependencies(&record.dependencies, dir);
@@ -630,6 +711,24 @@ impl App {
         }
     }
 
+    /// 计算「安装为新实例」的目标：按名称生成唯一实例 id，
+    /// 仅 Instance 布局会给出独立游戏目录。返回 (game_dir, (id, 显示名, 布局))。
+    fn new_instance_target(
+        &self,
+        base_dir: &Path,
+        name: &str,
+    ) -> (Option<PathBuf>, (String, String, InstanceLayout)) {
+        let layout = self.config.active_layout();
+        let instance_id = instance::unique_id(base_dir, name);
+        let game_dir = (layout == InstanceLayout::Instance).then(|| {
+            base_dir
+                .join("instances")
+                .join(&instance_id)
+                .join(instance::DEFAULT_GAME_DIR)
+        });
+        (game_dir, (instance_id, name.to_owned(), layout))
+    }
+
     pub(crate) fn start_modpack_install(&mut self, ctx: &egui::Context) {
         if self.modpack_installing || self.mod_installing.is_some() {
             return;
@@ -650,20 +749,13 @@ impl App {
             PathBuf::from(self.java_path.trim())
         };
         let with_optional = self.modpack_with_optional;
-        let layout = self.config.active_layout();
         let mirror = self.config.download_mirror.trim().to_owned();
         let name = path
             .file_stem()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| "modpack".to_owned());
-        let instance_id = instance::unique_id(&dir, &name);
-        let game_dir = (layout == InstanceLayout::Instance).then(|| {
-            dir.join("instances")
-                .join(&instance_id)
-                .join(instance::DEFAULT_GAME_DIR)
-        });
-        let target = Some((instance_id, name, layout));
+        let (game_dir, instance_target) = self.new_instance_target(&dir, &name);
         let tx = self.tx.clone();
         let progress_tx = tx.clone();
         let progress_ctx = ctx.clone();
@@ -687,7 +779,7 @@ impl App {
             let _ = tx.send(Message::ModpackDone {
                 dir: done_dir,
                 result,
-                instance: target,
+                instance: Some(instance_target),
             });
             done_ctx.request_repaint();
         });
@@ -784,24 +876,7 @@ impl App {
         kind: ProjectType,
         ctx: &egui::Context,
     ) {
-        if game_version.trim().is_empty() {
-            self.mod_error = Some(t("content.need_minecraft_version").to_owned());
-            return;
-        }
-        if kind == ProjectType::Mod && loader.as_deref().unwrap_or("").trim().is_empty() {
-            self.mod_error = Some(t("content.need_loader").to_owned());
-            return;
-        }
-        if kind == ProjectType::DataPack && self.mod_datapack_world.trim().is_empty() {
-            self.mod_error = Some(t("content.need_world").to_owned());
-            return;
-        }
-        if kind != ProjectType::Modpack
-            && self.mods_isolate()
-            && self.mods_target_instance().is_none()
-        {
-            self.mod_error =
-                Some(t("content.need_instance").to_owned());
+        if !self.check_mod_install_ready(&game_version, loader.as_deref(), kind) {
             return;
         }
         self.mod_installing = Some(project.clone());
@@ -809,69 +884,113 @@ impl App {
         self.mod_error = None;
         self.mod_notice = None;
         if kind == ProjectType::Modpack {
-            // 与本地安装共用同一套进度展示
-            self.modpack_installing = true;
-            self.modpack_progress = Some(t("modpack.installing").to_owned());
-            self.modpack_notice = None;
-            self.modpack_error = None;
-            let minecraft_dir = self.minecraft_dir();
-            let java = self
-                .effective_java("")
-                .or_else(|| {
-                    self.java_versions
-                        .first()
-                        .map(|runtime| runtime.executable.clone())
-                })
-                .unwrap_or_else(|| PathBuf::from("java"));
-            let loader = loader.unwrap_or_default();
-            let layout = self.config.active_layout();
-            let name = project.clone();
-            let instance_id = instance::unique_id(&minecraft_dir, &name);
-            let game_dir = (layout == InstanceLayout::Instance).then(|| {
-                minecraft_dir
-                    .join("instances")
-                    .join(&instance_id)
-                    .join(instance::DEFAULT_GAME_DIR)
-            });
-            let target = Some((instance_id, name, layout));
-            let tx = self.tx.clone();
-            let progress_tx = self.tx.clone();
-            let ctx = ctx.clone();
-            let progress_ctx = ctx.clone();
-            let archive_tx = self.tx.clone();
-            let archive_ctx = ctx.clone();
-            let done_dir = minecraft_dir.clone();
-            let mirror = self.config.download_mirror.trim().to_owned();
-            self.handle.spawn(async move {
-                // 在线安装同样用真实进度回调，而不是空回调
-                let reporter = Arc::new(move |progress: PackProgress| {
-                    let _ = progress_tx.send(Message::ModpackProgress(progress.describe()));
-                    progress_ctx.request_repaint();
-                });
-                let result = install_modpack_from_modrinth(
-                    &project,
-                    game_version.trim(),
-                    &loader,
-                    &minecraft_dir,
-                    &java,
-                    &mirror,
-                    game_dir.as_deref(),
-                    &mut move |progress: modrinth::ContentProgress| {
-                        let _ = archive_tx.send(Message::ModpackProgress(progress.describe()));
-                        archive_ctx.request_repaint();
-                    },
-                    reporter,
-                )
-                .await;
-                let _ = tx.send(Message::ModpackDone {
-                    dir: done_dir,
-                    result: result.map_err(|error| error.to_string()),
-                    instance: target,
-                });
-                ctx.request_repaint();
-            });
-            return;
+            self.start_modpack_online_install(project, game_version, loader, ctx);
+        } else {
+            self.start_content_install(project, game_version, loader, kind, ctx);
         }
+    }
+
+    /// 校验安装前置条件；不满足时写入 `mod_error` 并返回 false。
+    fn check_mod_install_ready(
+        &mut self,
+        game_version: &str,
+        loader: Option<&str>,
+        kind: ProjectType,
+    ) -> bool {
+        if game_version.trim().is_empty() {
+            self.mod_error = Some(t("content.need_minecraft_version").to_owned());
+            return false;
+        }
+        if kind == ProjectType::Mod && loader.unwrap_or("").trim().is_empty() {
+            self.mod_error = Some(t("content.need_loader").to_owned());
+            return false;
+        }
+        if kind == ProjectType::DataPack && self.mod_datapack_world.trim().is_empty() {
+            self.mod_error = Some(t("content.need_world").to_owned());
+            return false;
+        }
+        if kind != ProjectType::Modpack
+            && self.mods_isolate()
+            && self.mods_target_instance().is_none()
+        {
+            self.mod_error =
+                Some(t("content.need_instance").to_owned());
+            return false;
+        }
+        true
+    }
+
+    /// 从 Modrinth 在线安装整合包：先把 mrpack 下载到缓存目录，再按新实例安装。
+    fn start_modpack_online_install(
+        &mut self,
+        project: String,
+        game_version: String,
+        loader: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        // 与本地安装共用同一套进度展示
+        self.modpack_installing = true;
+        self.modpack_progress = Some(t("modpack.installing").to_owned());
+        self.modpack_notice = None;
+        self.modpack_error = None;
+        let minecraft_dir = self.minecraft_dir();
+        let java = self
+            .effective_java("")
+            .or_else(|| {
+                self.java_versions
+                    .first()
+                    .map(|runtime| runtime.executable.clone())
+            })
+            .unwrap_or_else(|| PathBuf::from("java"));
+        let loader = loader.unwrap_or_default();
+        let (game_dir, instance_target) = self.new_instance_target(&minecraft_dir, &project);
+        let tx = self.tx.clone();
+        let progress_tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let progress_ctx = ctx.clone();
+        let archive_tx = self.tx.clone();
+        let archive_ctx = ctx.clone();
+        let done_dir = minecraft_dir.clone();
+        let mirror = self.config.download_mirror.trim().to_owned();
+        self.handle.spawn(async move {
+            // 在线安装同样用真实进度回调，而不是空回调
+            let reporter = Arc::new(move |progress: PackProgress| {
+                let _ = progress_tx.send(Message::ModpackProgress(progress.describe()));
+                progress_ctx.request_repaint();
+            });
+            let result = install_modpack_from_modrinth(
+                &project,
+                game_version.trim(),
+                &loader,
+                &minecraft_dir,
+                &java,
+                &mirror,
+                game_dir.as_deref(),
+                &mut move |progress: modrinth::ContentProgress| {
+                    let _ = archive_tx.send(Message::ModpackProgress(progress.describe()));
+                    archive_ctx.request_repaint();
+                },
+                reporter,
+            )
+            .await;
+            let _ = tx.send(Message::ModpackDone {
+                dir: done_dir,
+                result: result.map_err(|error| error.to_string()),
+                instance: Some(instance_target),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// 下载单个内容（Mod/资源包/光影包/数据包）到当前目标目录。
+    fn start_content_install(
+        &mut self,
+        project: String,
+        game_version: String,
+        loader: Option<String>,
+        kind: ProjectType,
+        ctx: &egui::Context,
+    ) {
         let target = self.content_dir(kind);
         let loader = loader.unwrap_or_default();
         let tx = self.tx.clone();
@@ -920,6 +1039,64 @@ impl App {
     }
 }
 
+/// 来源实例下拉的显示文案；独立实例附带实际版本 id 以便区分同名实例。
+fn instance_option_label(instance: &InstalledInstance) -> String {
+    let name = if instance.managed {
+        format!("{}  ({})", instance.selection_label(), instance.version_id)
+    } else {
+        instance.selection_label()
+    };
+    match (instance.loader, &instance.game_version) {
+        (Some(tag), Some(version)) => format!("{name}  · {tag} {version}"),
+        (Some(tag), None) => format!("{name}  · {tag}"),
+        (None, Some(version)) => format!("{name}  · {version}"),
+        (None, None) => name,
+    }
+}
+
+/// 读取清单文本；清单缺失属于首次使用的正常情况，不视为错误。
+fn read_manifest(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        // 首次使用时清单不存在属于正常情况，其余 IO 失败需要记录
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            logging::error("content", &error.to_string());
+            None
+        }
+    }
+}
+
+/// 列出 `saves/` 下含 `level.dat` 的世界目录名。
+fn list_worlds(saves_dir: &Path) -> Vec<String> {
+    let entries = match std::fs::read_dir(saves_dir) {
+        Ok(entries) => entries,
+        // 实例没玩过游戏时不存在 saves 目录，属于正常情况；其余失败值得记录
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            logging::error("content", &error.to_string());
+            return Vec::new();
+        }
+    };
+    let mut worlds = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                logging::error("content", &error.to_string());
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.is_dir() && path.join("level.dat").is_file() {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                worlds.push(name.to_owned());
+            }
+        }
+    }
+    worlds
+}
+
 /// Download a modpack from Modrinth and install it as a new instance.
 async fn install_modpack_from_modrinth(
     project: &str,
@@ -948,7 +1125,10 @@ async fn install_modpack_from_modrinth(
         game_dir,
     };
     let result = modpack::install_file(&archive, &options, reporter).await;
-    let _ = std::fs::remove_file(&archive);
+    // 临时包清理失败会残留缓存文件，记录下来便于排查
+    if let Err(error) = std::fs::remove_file(&archive) {
+        logging::error("modpack", &error.to_string());
+    }
     result.map_err(|error| error.to_string())
 }
 

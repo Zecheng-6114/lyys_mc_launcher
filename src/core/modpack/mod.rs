@@ -22,6 +22,7 @@ use thiserror::Error;
 use mc_launcher_core::loader::common::{LoaderSpec, LoaderVersion};
 
 use super::install;
+use super::logging;
 use super::i18n::{t, tf};
 
 /// 同时下载的文件数。
@@ -44,7 +45,11 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
             .build()
-            .unwrap_or_default()
+            .unwrap_or_else(|error| {
+                // 默认客户端没有自定义 User-Agent，可能被 CDN 拒绝，回退必须留痕。
+                logging::error("modpack", &format!("failed to build HTTP client: {error}"));
+                reqwest::Client::default()
+            })
     })
 }
 
@@ -266,6 +271,50 @@ pub async fn install_file(
         return Err(ModpackError::Parse(t("modpack.error.no_version").to_owned()));
     }
 
+    let (version_id, minecraft_time, loader_time) =
+        install_base_versions(&manifest, options, &reporter).await?;
+    timings.minecraft = minecraft_time;
+    timings.loader = loader_time;
+
+    let game_dir = options
+        .game_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| options.minecraft_dir.join("versions").join(&version_id));
+    fs::create_dir_all(&game_dir)?;
+
+    let (files, excluded) = select_pack_files(&manifest, &game_dir, options.with_optional)?;
+    let total = files.len();
+    let download_started = Instant::now();
+    download_files(&files, reporter.clone()).await?;
+    timings.download = download_started.elapsed();
+
+    let (overrides, overrides_time) =
+        apply_overrides(path, &detected, &manifest, &game_dir, &reporter).await?;
+    timings.overrides = overrides_time;
+
+    copy_entry(
+        path,
+        &format!("{}{}", detected.prefix, manifest.manifest_name),
+        &game_dir.join(&manifest.manifest_name),
+    )?;
+    write_record(&game_dir, &manifest, path, &excluded)?;
+
+    Ok(InstallReport {
+        version_id,
+        game_dir,
+        files: total,
+        overrides,
+        excluded,
+        timings,
+    })
+}
+
+/// 安装游戏本体与模组加载器，返回版本 id 及两段各自的耗时。
+async fn install_base_versions(
+    manifest: &PackManifest,
+    options: &InstallOptions<'_>,
+    reporter: &Arc<dyn Fn(PackProgress) + Send + Sync>,
+) -> Result<(String, Duration, Duration), ModpackError> {
     // 先安装对应版本与模组加载器，得到版本 id；实例的隔离目录就是它的游戏目录
     let minecraft_dir = options.minecraft_dir.to_path_buf();
     let java = options.java.to_path_buf();
@@ -305,15 +354,15 @@ pub async fn install_file(
         Ok((installed.version_id, minecraft_time, loader_started.elapsed()))
     })
     .await??;
-    timings.minecraft = minecraft_time;
-    timings.loader = loader_time;
+    Ok((version_id, minecraft_time, loader_time))
+}
 
-    let game_dir = options
-        .game_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| options.minecraft_dir.join("versions").join(&version_id));
-    fs::create_dir_all(&game_dir)?;
-
+/// 过滤客户端不支持与未勾选的可选文件，并映射到游戏目录内的目标路径。
+fn select_pack_files(
+    manifest: &PackManifest,
+    game_dir: &Path,
+    with_optional: bool,
+) -> Result<(Vec<(PackFile, PathBuf)>, Vec<String>), ModpackError> {
     let mut files = Vec::new();
     let mut excluded = Vec::new();
     let mut seen = HashSet::new();
@@ -321,7 +370,7 @@ pub async fn install_file(
         if file.client_unsupported {
             continue;
         }
-        if file.optional && !options.with_optional {
+        if file.optional && !with_optional {
             excluded.push(file.path.clone());
             continue;
         }
@@ -334,16 +383,21 @@ pub async fn install_file(
         let relative = safe_relative(&file.path)?;
         files.push((file.clone(), game_dir.join(relative)));
     }
+    Ok((files, excluded))
+}
 
-    let total = files.len();
-    let download_started = Instant::now();
-    download_files(&files, reporter.clone()).await?;
-    timings.download = download_started.elapsed();
-
+/// 解压覆盖文件夹，返回解压文件数与耗时。
+async fn apply_overrides(
+    path: &Path,
+    detected: &Detected,
+    manifest: &PackManifest,
+    game_dir: &Path,
+    reporter: &Arc<dyn Fn(PackProgress) + Send + Sync>,
+) -> Result<(usize, Duration), ModpackError> {
     let overrides_path = path.to_path_buf();
     let overrides_prefix = detected.prefix.clone();
     let overrides_dirs = manifest.overrides.clone();
-    let overrides_game_dir = game_dir.clone();
+    let overrides_game_dir = game_dir.to_path_buf();
     let report = reporter.clone();
     let (overrides, overrides_time) = tokio::task::spawn_blocking(move || {
         report(PackProgress {
@@ -360,23 +414,7 @@ pub async fn install_file(
         Ok::<_, ModpackError>((extracted, started.elapsed()))
     })
     .await??;
-    timings.overrides = overrides_time;
-
-    copy_entry(
-        path,
-        &format!("{}{}", detected.prefix, manifest.manifest_name),
-        &game_dir.join(&manifest.manifest_name),
-    )?;
-    write_record(&game_dir, &manifest, path, &excluded)?;
-
-    Ok(InstallReport {
-        version_id,
-        game_dir,
-        files: total,
-        overrides,
-        excluded,
-        timings,
-    })
+    Ok((overrides, overrides_time))
 }
 
 /// 网络错误时重试几次，已下载完的文件会在下一轮被跳过。
@@ -402,7 +440,21 @@ where
 /// 识别压缩包属于哪种整合包格式。
 pub fn detect(path: &Path) -> Result<Detected, ModpackError> {
     let mut archive = open_archive(path)?;
-    let names: Vec<String> = (0..archive.len())
+    let names = entry_names(&mut archive);
+    let name_set: HashSet<&str> = names.iter().map(String::as_str).collect();
+    for prefix in candidate_prefixes(&names) {
+        if let Some(detected) = detect_manifest(&mut archive, &name_set, prefix) {
+            return Ok(detected);
+        }
+    }
+    Err(ModpackError::Parse(
+        t("modpack.error.unsupported").to_owned(),
+    ))
+}
+
+/// 列出压缩包内全部条目路径（统一为正斜杠，读不了的条目按空串占位）。
+fn entry_names(archive: &mut zip::ZipArchive<fs::File>) -> Vec<String> {
+    (0..archive.len())
         .map(|index| {
             archive
                 .by_index(index)
@@ -410,50 +462,56 @@ pub fn detect(path: &Path) -> Result<Detected, ModpackError> {
                 .and_then(|entry| entry.name().ok().map(|name| normalize_name(&name)))
                 .unwrap_or_default()
         })
-        .collect();
-    let name_set: HashSet<&str> = names.iter().map(String::as_str).collect();
-    let mut prefixes = vec![String::new()];
+        .collect()
+}
+
+/// 候选的顶层前缀：压缩包根目录，以及各顶层目录（整合包可能整体嵌套一层）。
+fn candidate_prefixes(names: &[String]) -> Vec<String> {
     let mut nested = std::collections::BTreeSet::new();
-    for name in &names {
+    for name in names {
         if let Some((top, _)) = name.split_once('/') {
             nested.insert(format!("{top}/"));
         }
     }
+    let mut prefixes = vec![String::new()];
     prefixes.extend(nested);
+    prefixes
+}
 
-    for prefix in prefixes {
-        if name_set.contains(format!("{prefix}modrinth.index.json").as_str()) {
-            return Ok(Detected {
-                provider: Provider::Modrinth,
-                prefix,
-                manifest_name: "modrinth.index.json".to_owned(),
-            });
-        }
-        if name_set.contains(format!("{prefix}server-manifest.json").as_str()) {
-            return Ok(Detected {
-                provider: Provider::Server,
-                prefix,
-                manifest_name: "server-manifest.json".to_owned(),
-            });
-        }
-        let manifest_name = format!("{prefix}manifest.json");
-        if name_set.contains(manifest_name.as_str())
-            && let Some(text) = read_entry_text(&mut archive, &manifest_name)
-            && let Ok(json) = serde_json::from_str::<Value>(&text)
-        {
-            if json["minecraft"].is_object() {
-                return Ok(Detected {
-                    provider: Provider::CurseForge,
-                    prefix,
-                    manifest_name: "manifest.json".to_owned(),
-                });
-            }
-        }
+/// 在指定前缀下检查已知清单文件；CurseForge 还需确认 manifest 的 minecraft 字段。
+fn detect_manifest(
+    archive: &mut zip::ZipArchive<fs::File>,
+    names: &HashSet<&str>,
+    prefix: String,
+) -> Option<Detected> {
+    if names.contains(format!("{prefix}modrinth.index.json").as_str()) {
+        return Some(Detected {
+            provider: Provider::Modrinth,
+            prefix,
+            manifest_name: "modrinth.index.json".to_owned(),
+        });
     }
-
-    Err(ModpackError::Parse(
-        t("modpack.error.unsupported").to_owned(),
-    ))
+    if names.contains(format!("{prefix}server-manifest.json").as_str()) {
+        return Some(Detected {
+            provider: Provider::Server,
+            prefix,
+            manifest_name: "server-manifest.json".to_owned(),
+        });
+    }
+    let manifest_path = format!("{prefix}manifest.json");
+    if !names.contains(manifest_path.as_str()) {
+        return None;
+    }
+    let text = read_entry_text(archive, &manifest_path)?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    if !json["minecraft"].is_object() {
+        return None;
+    }
+    Some(Detected {
+        provider: Provider::CurseForge,
+        prefix,
+        manifest_name: "manifest.json".to_owned(),
+    })
 }
 
 /// 读取并解析清单；顺带记录“解析清单”和“解析元数据”两段耗时。
@@ -543,10 +601,8 @@ fn extract_overrides(
     let mut extracted = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let name = match entry.name() {
-            Ok(name) => normalize_name(&name),
-            Err(_) => continue,
-        };
+        // 条目名读不出来说明压缩包已损坏，静默跳过会让覆盖文件无声缺失。
+        let name = normalize_name(&entry.name()?);
         if name.ends_with('/') {
             continue;
         }
@@ -590,18 +646,30 @@ async fn download_files(
             let tracker = Arc::clone(&tracker);
             set.spawn(async move { download_one(client, &file, &dest, &tracker).await });
         }
-        if let Some(result) = set.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(error.to_string()),
-                Err(error) => failures.push(error.to_string()),
-            }
+        if let Some(text) = set.join_next().await.and_then(join_failure_text) {
+            failures.push(text);
         }
     }
     tracker.emit(true);
     if failures.is_empty() {
         return Ok(());
     }
+    Err(summarize_failures(failures, files.len()))
+}
+
+/// 统一任务 join 的两种失败（调度层 JoinError 与下载本身的错误），无失败时返回 None。
+fn join_failure_text(
+    joined: Result<Result<(), ModpackError>, tokio::task::JoinError>,
+) -> Option<String> {
+    match joined {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
+/// 汇总多个文件的下载失败信息，只展示前 5 条避免错误过长。
+fn summarize_failures(failures: Vec<String>, total: usize) -> ModpackError {
     let shown = failures.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
     let more = failures.len().saturating_sub(5);
     let suffix = if more > 0 {
@@ -609,11 +677,11 @@ async fn download_files(
     } else {
         String::new()
     };
-    Err(ModpackError::Download(format!(
+    ModpackError::Download(format!(
         "{} of {} files failed: {shown}{suffix}",
         failures.len(),
-        files.len(),
-    )))
+        total,
+    ))
 }
 
 /// 下载过程中的字节统计，供回调按一定频率汇报。
@@ -654,9 +722,15 @@ impl Tracker {
 
     /// 开始下载某个文件，立刻汇报一次让界面切到新文件。
     fn begin(&self, path: &str) {
-        if let Ok(mut current) = self.current.lock() {
-            *current = Some(path.to_owned());
-        }
+        // 进度锁中毒说明有线程 panic 过，恢复内部值继续汇报，但要留痕。
+        let mut current = match self.current.lock() {
+            Ok(current) => current,
+            Err(poisoned) => {
+                logging::error("modpack", "download progress lock poisoned");
+                poisoned.into_inner()
+            }
+        };
+        *current = Some(path.to_owned());
         self.emit(true);
     }
 
@@ -680,8 +754,13 @@ impl Tracker {
 
     fn emit(&self, force: bool) {
         let bytes_done = self.bytes_done.load(Ordering::Relaxed);
-        let Ok(mut rate) = self.rate.lock() else {
-            return;
+        // 中毒时恢复内部值继续汇报；若直接 return，界面进度会永久停在最后一次成功汇报。
+        let mut rate = match self.rate.lock() {
+            Ok(rate) => rate,
+            Err(poisoned) => {
+                logging::error("modpack", "download rate lock poisoned");
+                poisoned.into_inner()
+            }
         };
         let elapsed = rate.last_emit.elapsed();
         if !force && elapsed < PROGRESS_INTERVAL {
@@ -696,7 +775,10 @@ impl Tracker {
         rate.last_emit = Instant::now();
         rate.last_bytes = bytes_done;
         drop(rate);
-        let current = self.current.lock().ok().and_then(|current| current.clone());
+        let current = match self.current.lock() {
+            Ok(current) => current.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
         (self.reporter)(PackProgress {
             stage: "files",
             done: self.files_done.load(Ordering::Relaxed),
@@ -743,41 +825,74 @@ async fn download_one(
     // sha1 唯一标识内容，命中缓存直接复制到目标，重复安装不再消耗流量
     let cache = pack_cache_path(file);
     if let Some(path) = cache.as_deref().filter(|path| file_matches(path, file)) {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(path, dest)?;
+        copy_cached_file(path, dest)?;
         tracker.skip(file.size.unwrap_or(0));
         return Ok(());
     }
-    let write_target = cache.clone().unwrap_or_else(|| dest.to_path_buf());
+    fetch_to_dest(client, file, dest, cache.as_deref(), tracker).await
+}
+
+/// 把缓存文件复制到目标路径。
+fn copy_cached_file(src: &Path, dest: &Path) -> Result<(), ModpackError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dest)?;
+    Ok(())
+}
+
+/// 单个文件在缓存与目标之间的落位信息，供同一文件的各次下载尝试共用。
+struct FetchTarget<'a> {
+    file: &'a PackFile,
+    dest: &'a Path,
+    /// 缓存文件路径；有缓存时先写缓存再复制到目标。
+    cache: Option<&'a Path>,
+    /// 本次实际写入的路径（缓存路径或目标路径）。
+    write_target: PathBuf,
+}
+
+impl<'a> FetchTarget<'a> {
+    fn new(file: &'a PackFile, dest: &'a Path, cache: Option<&'a Path>) -> Self {
+        let write_target = cache
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dest.to_path_buf());
+        Self {
+            file,
+            dest,
+            cache,
+            write_target,
+        }
+    }
+
+    /// 有缓存时用带序号的临时名，避免并发任务互相覆盖；直写目标时沿用固定后缀。
+    fn part_path(&self) -> PathBuf {
+        if self.cache.is_some() {
+            unique_part_path(&self.write_target)
+        } else {
+            part_path(&self.write_target)
+        }
+    }
+}
+
+/// 依次尝试各 URL，临时错误重试；有缓存时先写缓存再复制到目标，
+/// 让并发任务通过唯一临时名各自原子落位。
+async fn fetch_to_dest(
+    client: &reqwest::Client,
+    file: &PackFile,
+    dest: &Path,
+    cache: Option<&Path>,
+    tracker: &Tracker,
+) -> Result<(), ModpackError> {
+    let target = FetchTarget::new(file, dest, cache);
     let mut last_error = None;
     for url in &file.urls {
-        for attempt in 1..=DOWNLOAD_ATTEMPTS {
-            let part = if cache.is_some() {
-                unique_part_path(&write_target)
-            } else {
-                part_path(&write_target)
-            };
-            match stream_to_file(client, url, file, &write_target, &part, tracker).await {
-                Ok(()) => {
-                    if let Some(path) = &cache {
-                        if let Some(parent) = dest.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::copy(path, dest)?;
-                    }
-                    tracker.finish();
-                    return Ok(());
-                }
-                Err(FetchError::Retry(message)) if attempt < DOWNLOAD_ATTEMPTS => {
-                    last_error = Some(message);
-                    tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
-                }
-                Err(FetchError::Retry(message)) | Err(FetchError::Fatal(message)) => {
-                    last_error = Some(message);
-                    break;
-                }
+        match fetch_from_url(client, url, &target, tracker).await {
+            Ok(()) => {
+                finish_download(&target, tracker)?;
+                return Ok(());
+            }
+            Err(FetchError::Retry(message)) | Err(FetchError::Fatal(message)) => {
+                last_error = Some(message);
             }
         }
     }
@@ -786,15 +901,45 @@ async fn download_one(
     ))
 }
 
+/// 下载成功后把缓存复制到目标（有缓存时）并计入已完成文件数。
+fn finish_download(target: &FetchTarget<'_>, tracker: &Tracker) -> Result<(), ModpackError> {
+    if let Some(path) = target.cache {
+        copy_cached_file(path, target.dest)?;
+    }
+    tracker.finish();
+    Ok(())
+}
+
+/// 对同一个 URL 重试到上限；返回最后一次的失败原因，由调用方决定是否换下一个源。
+async fn fetch_from_url(
+    client: &reqwest::Client,
+    url: &str,
+    target: &FetchTarget<'_>,
+    tracker: &Tracker,
+) -> Result<(), FetchError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let part = target.part_path();
+        match stream_to_file(client, url, target, &part, tracker).await {
+            Ok(()) => return Ok(()),
+            Err(FetchError::Retry(_)) if attempt < DOWNLOAD_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// 流式下载到 `.part` 文件，边写边算校验值，成功后原子改名到 `dest`。
 async fn stream_to_file(
     client: &reqwest::Client,
     url: &str,
-    file: &PackFile,
-    dest: &Path,
+    target: &FetchTarget<'_>,
     part: &Path,
     tracker: &Tracker,
 ) -> Result<(), FetchError> {
+    let file = target.file;
     let mut response = client
         .get(url)
         .send()
@@ -816,7 +961,7 @@ async fn stream_to_file(
             "{url} reported {length} bytes, expected {expected}"
         )));
     }
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = target.dest.parent() {
         fs::create_dir_all(parent).map_err(|error| FetchError::Fatal(error.to_string()))?;
     }
 
@@ -828,7 +973,7 @@ async fn stream_to_file(
             return Err(error);
         }
     }
-    fs::rename(part, dest).map_err(|error| {
+    fs::rename(part, target.dest).map_err(|error| {
         let _ = fs::remove_file(part);
         FetchError::Fatal(format!("failed to move {} into place: {error}", file.path))
     })

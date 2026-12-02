@@ -12,104 +12,22 @@ use crate::gui::app::{App, DirPickTarget, LoaderChoice, Message};
 impl App {
     /// 安装页：只负责安装服务端。
     pub(crate) fn server_install_section(&mut self, ui: &mut egui::Ui) {
-        let mut install_clicked = false;
-        let mut browse_clicked = false;
-
-        egui::ScrollArea::vertical()
+        let (install_clicked, browse_clicked) = egui::ScrollArea::vertical()
             .id_salt("server_install_page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.label(t("server.install_title"));
-                ui.horizontal(|ui| {
-                    ui.label(t("install.version"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server_version)
-                            .id_salt("server_version"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t("install.name"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server_name)
-                            .id_salt("server_name")
-                            .hint_text(t("server.name_hint")),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t("server.dir"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server_dir)
-                            .id_salt("server_dir")
-                            .hint_text(t("server.dir_hint")),
-                    );
-                    if ui
-                        .add_enabled(!self.dir_picking, egui::Button::new(t("settings.browse")))
-                        .clicked()
-                    {
-                        browse_clicked = true;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(t("install.loader"));
-                    egui::ComboBox::from_id_salt("server_loader")
-                        .selected_text(self.server_loader.label())
-                        .show_ui(ui, |ui| {
-                            for choice in LoaderChoice::ALL {
-                                ui.selectable_value(
-                                    &mut self.server_loader,
-                                    choice,
-                                    choice.label(),
-                                );
-                            }
-                        });
-                    if self.server_loader != LoaderChoice::Vanilla {
-                        ui.label(t("install.loader_version"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.server_loader_version)
-                                .id_salt("server_loader_version")
-                                .hint_text(t("common.latest")),
-                        );
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(t("server.memory"));
-                    ui.add(
-                        egui::DragValue::new(&mut self.server_memory)
-                            .range(0..=65536)
-                            .speed(64.0),
-                    );
-                    ui.label(t("server.port"));
-                    ui.add(
-                        egui::DragValue::new(&mut self.server_port)
-                            .range(1..=65535)
-                            .speed(1.0),
-                    );
-                });
+                self.server_version_row(ui);
+                self.server_name_row(ui);
+                let browse_clicked = self.server_dir_row(ui);
+                self.server_loader_row(ui);
+                self.server_memory_port_row(ui);
                 ui.checkbox(&mut self.server_eula, t("server.eula"));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.server_installing,
-                            egui::Button::new(t("server.install")),
-                        )
-                        .clicked()
-                    {
-                        install_clicked = true;
-                    }
-                    if self.server_installing {
-                        ui.add(egui::widgets::Spinner::new().size(14.0));
-                        if let Some(progress) = &self.server_progress {
-                            ui.label(progress.as_str());
-                        }
-                    }
-                });
-                if let Some(notice) = &self.server_notice {
-                    ui.label(notice.as_str());
-                }
-                if let Some(error) = &self.server_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error.as_str());
-                }
-            });
+                let install_clicked = self.server_install_actions(ui);
+                self.server_feedback(ui);
+                (install_clicked, browse_clicked)
+            })
+            .inner;
 
         if browse_clicked {
             self.request_dir_pick(DirPickTarget::ServerDir, ui.ctx());
@@ -119,40 +37,122 @@ impl App {
         }
     }
 
+    fn server_version_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(t("install.version"));
+            ui.add(egui::TextEdit::singleline(&mut self.server_version).id_salt("server_version"));
+        });
+    }
+
+    fn server_name_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(t("install.name"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.server_name)
+                    .id_salt("server_name")
+                    .hint_text(t("server.name_hint")),
+            );
+        });
+    }
+
+    /// 目录输入行；返回是否点击了浏览。
+    fn server_dir_row(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut browse_clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(t("server.dir"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.server_dir)
+                    .id_salt("server_dir")
+                    .hint_text(t("server.dir_hint")),
+            );
+            if ui
+                .add_enabled(!self.dir_picking, egui::Button::new(t("settings.browse")))
+                .clicked()
+            {
+                browse_clicked = true;
+            }
+        });
+        browse_clicked
+    }
+
+    fn server_loader_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("install.loader"));
+            egui::ComboBox::from_id_salt("server_loader")
+                .selected_text(self.server_loader.label())
+                .show_ui(ui, |ui| {
+                    for choice in LoaderChoice::ALL {
+                        ui.selectable_value(&mut self.server_loader, choice, choice.label());
+                    }
+                });
+            if self.server_loader != LoaderChoice::Vanilla {
+                ui.label(t("install.loader_version"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.server_loader_version)
+                        .id_salt("server_loader_version")
+                        .hint_text(t("common.latest")),
+                );
+            }
+        });
+    }
+
+    fn server_memory_port_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("server.memory"));
+            ui.add(
+                egui::DragValue::new(&mut self.server_memory)
+                    .range(0..=65536)
+                    .speed(64.0),
+            );
+            ui.label(t("server.port"));
+            ui.add(
+                egui::DragValue::new(&mut self.server_port)
+                    .range(1..=65535)
+                    .speed(1.0),
+            );
+        });
+    }
+
+    /// 安装按钮与安装进度；返回是否点击了安装。
+    fn server_install_actions(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut install_clicked = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.server_installing,
+                    egui::Button::new(t("server.install")),
+                )
+                .clicked()
+            {
+                install_clicked = true;
+            }
+            if self.server_installing {
+                ui.add(egui::widgets::Spinner::new().size(14.0));
+                if let Some(progress) = &self.server_progress {
+                    ui.label(progress.as_str());
+                }
+            }
+        });
+        install_clicked
+    }
+
+    /// 安装页与启动页共用的提示/错误行。
+    fn server_feedback(&self, ui: &mut egui::Ui) {
+        if let Some(notice) = &self.server_notice {
+            ui.label(notice.as_str());
+        }
+        if let Some(error) = &self.server_error {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
+    }
+
     /// 启动页：服务端列表、启停与控制台。
     pub(crate) fn launch_server_section(&mut self, ui: &mut egui::Ui) {
-        let mut start_clicked = false;
-        let mut stop_clicked = false;
-        let mut send_clicked = false;
-
         ui.label(t("server.list"));
         if self.servers.is_empty() {
             ui.label(t("server.list_empty"));
         } else {
-            egui::ScrollArea::vertical()
-                .id_salt("server_list")
-                .max_height(110.0)
-                .show(ui, |ui| {
-                    for (index, server) in self.servers.iter().enumerate() {
-                        let running = self
-                            .server_runtime
-                            .as_ref()
-                            .is_some_and(|runtime| runtime.dir() == &server.dir);
-                        let text = format!(
-                            "{}{}  {}  {}",
-                            if running { "● " } else { "" },
-                            server.name,
-                            server.minecraft_version,
-                            server.loader.label()
-                        );
-                        if ui
-                            .selectable_label(self.server_selected == Some(index), text)
-                            .clicked()
-                        {
-                            self.server_selected = Some(index);
-                        }
-                    }
-                });
+            self.server_list(ui);
         }
 
         let selected = self
@@ -167,49 +167,52 @@ impl App {
             .server_runtime
             .as_ref()
             .is_some_and(|runtime| runtime.dir() == &server.dir);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(server.name.as_str());
-            ui.label(format!(
-                "{}  {}{}",
-                server.minecraft_version,
-                server.loader.label(),
-                if server.loader_version.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", server.loader_version)
-                }
-            ));
-        });
-        ui.horizontal_wrapped(|ui| {
-            let java = if server.java.trim().is_empty() {
-                t("server.java_system")
-            } else {
-                server.java.as_str()
-            };
-            ui.label(format!("Java: {java}"));
-            ui.label(format!("{}: {} MiB", t("server.memory"), server.memory_mb));
-            ui.label(format!("{}: {}", t("server.port"), server.port));
-        });
-        ui.label(egui::RichText::new(server.dir.display().to_string()).monospace());
-        ui.horizontal(|ui| {
-            let can_start = !running && server.installed();
-            if ui
-                .add_enabled(can_start, egui::Button::new(t("server.start")))
-                .clicked()
-            {
-                start_clicked = true;
-            }
-            if ui
-                .add_enabled(running, egui::Button::new(t("server.stop")))
-                .clicked()
-            {
-                stop_clicked = true;
-            }
-            if !server.installed() {
-                ui.label(t("server.not_installed"));
-            }
-        });
+        server_summary(ui, &server);
+        let (start_clicked, stop_clicked) = server_control_buttons(ui, &server, running);
         ui.label(t("server.console"));
+        self.server_console_area(ui);
+        let send_clicked = self.server_command_row(ui, running);
+        self.server_feedback(ui);
+
+        if start_clicked {
+            self.server_start(ui.ctx());
+        }
+        if stop_clicked {
+            self.server_stop();
+        }
+        if send_clicked {
+            self.server_send();
+        }
+    }
+
+    fn server_list(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("server_list")
+            .max_height(110.0)
+            .show(ui, |ui| {
+                for (index, server) in self.servers.iter().enumerate() {
+                    let running = self
+                        .server_runtime
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.dir() == &server.dir);
+                    let text = format!(
+                        "{}{}  {}  {}",
+                        if running { "● " } else { "" },
+                        server.name,
+                        server.minecraft_version,
+                        server.loader.label()
+                    );
+                    if ui
+                        .selectable_label(self.server_selected == Some(index), text)
+                        .clicked()
+                    {
+                        self.server_selected = Some(index);
+                    }
+                }
+            });
+    }
+
+    fn server_console_area(&self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt("server_console")
             .max_height(220.0)
@@ -223,6 +226,11 @@ impl App {
                     ui.monospace(line);
                 }
             });
+    }
+
+    /// 命令输入行；回车与发送按钮都算提交，返回是否需要发送。
+    fn server_command_row(&mut self, ui: &mut egui::Ui, running: bool) -> bool {
+        let mut send_clicked = false;
         ui.horizontal(|ui| {
             let response = ui.add_enabled(
                 running,
@@ -241,21 +249,28 @@ impl App {
                 send_clicked = true;
             }
         });
-        if let Some(notice) = &self.server_notice {
-            ui.label(notice.as_str());
-        }
-        if let Some(error) = &self.server_error {
-            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
-        }
+        send_clicked
+    }
 
-        if start_clicked {
-            self.server_start(ui.ctx());
+    /// 名称未填时按版本与加载器生成默认名。
+    fn server_install_name(&self, version: &str, loader: ServerLoader) -> String {
+        let name = self.server_name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
         }
-        if stop_clicked {
-            self.server_stop();
+        if loader == ServerLoader::Vanilla {
+            format!("server-{version}")
+        } else {
+            format!("server-{version}-{}", loader.label().to_ascii_lowercase())
         }
-        if send_clicked {
-            self.server_send();
+    }
+
+    /// 目录未填时使用默认目录；路径生成失败直接返回错误文案。
+    fn server_install_dir(&self, name: &str) -> Result<PathBuf, String> {
+        if self.server_dir.trim().is_empty() {
+            server::default_dir(name).map_err(|error| error.to_string())
+        } else {
+            Ok(PathBuf::from(self.server_dir.trim()))
         }
     }
 
@@ -266,28 +281,13 @@ impl App {
             return;
         }
         let loader = to_server_loader(self.server_loader);
-        let name = {
-            let name = self.server_name.trim();
-            if name.is_empty() {
-                if loader == ServerLoader::Vanilla {
-                    format!("server-{version}")
-                } else {
-                    format!("server-{version}-{}", loader.label().to_ascii_lowercase())
-                }
-            } else {
-                name.to_owned()
+        let name = self.server_install_name(&version, loader);
+        let dir = match self.server_install_dir(&name) {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.server_error = Some(error);
+                return;
             }
-        };
-        let dir = if self.server_dir.trim().is_empty() {
-            match server::default_dir(&name) {
-                Ok(dir) => dir,
-                Err(error) => {
-                    self.server_error = Some(error.to_string());
-                    return;
-                }
-            }
-        } else {
-            PathBuf::from(self.server_dir.trim())
         };
         let def = ServerDef {
             name,
@@ -415,6 +415,59 @@ impl App {
             self.log.push(line);
         }
     }
+}
+
+/// 服务端摘要：名称、版本与加载器、Java/内存/端口以及目录。
+fn server_summary(ui: &mut egui::Ui, server: &ServerDef) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(server.name.as_str());
+        ui.label(format!(
+            "{}  {}{}",
+            server.minecraft_version,
+            server.loader.label(),
+            if server.loader_version.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", server.loader_version)
+            }
+        ));
+    });
+    ui.horizontal_wrapped(|ui| {
+        let java = if server.java.trim().is_empty() {
+            t("server.java_system")
+        } else {
+            server.java.as_str()
+        };
+        ui.label(format!("Java: {java}"));
+        ui.label(format!("{}: {} MiB", t("server.memory"), server.memory_mb));
+        ui.label(format!("{}: {}", t("server.port"), server.port));
+    });
+    ui.label(egui::RichText::new(server.dir.display().to_string()).monospace());
+}
+
+/// 启停按钮行；返回 (是否点击启动, 是否点击停止)。
+fn server_control_buttons(ui: &mut egui::Ui, server: &ServerDef, running: bool) -> (bool, bool) {
+    let mut start_clicked = false;
+    let mut stop_clicked = false;
+    ui.horizontal(|ui| {
+        let can_start = !running && server.installed();
+        if ui
+            .add_enabled(can_start, egui::Button::new(t("server.start")))
+            .clicked()
+        {
+            start_clicked = true;
+        }
+        if ui
+            .add_enabled(running, egui::Button::new(t("server.stop")))
+            .clicked()
+        {
+            stop_clicked = true;
+        }
+        if !server.installed() {
+            ui.label(t("server.not_installed"));
+        }
+    });
+    (start_clicked, stop_clicked)
 }
 
 fn to_server_loader(choice: LoaderChoice) -> ServerLoader {

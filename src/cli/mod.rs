@@ -86,8 +86,7 @@ impl CliError {
             Self::Task(_) => "install_task",
             Self::Server(_) => "server",
             Self::Instance(_) => "instance",
-            Self::UnknownServerLoader(_) => "unknown_loader",
-            Self::UnknownLoader(_) => "unknown_loader",
+            Self::UnknownServerLoader(_) | Self::UnknownLoader(_) => "unknown_loader",
             #[cfg(feature = "self-update")]
             Self::Update(_) => "update",
             Self::Usage { .. } => "usage",
@@ -110,26 +109,10 @@ impl CliError {
             Self::Auth(error) => error.message(),
             Self::Launch(error) => error.message(),
             Self::Modrinth(error) => error.message(),
-            Self::Config(error) => {
-                let detail = error.to_string();
-                tf("cli.error.config", &[("error", detail.as_str())])
-            }
-            Self::Core(error) => {
-                let detail = error.to_string();
-                tf("cli.error.core", &[("error", detail.as_str())])
-            }
+            Self::Usage { key, args, .. } => usage_message(key, args),
             Self::Game(status) => {
                 let status = status.to_string();
                 tf("cli.error.game_exit", &[("status", status.as_str())])
-            }
-            Self::Task(detail) => tf("cli.error.task_failed", &[("error", detail.as_str())]),
-            Self::Server(error) => {
-                let detail = error.to_string();
-                tf("cli.error.server", &[("error", detail.as_str())])
-            }
-            Self::Instance(error) => {
-                let detail = error.to_string();
-                tf("cli.error.instance", &[("error", detail.as_str())])
             }
             Self::UnknownServerLoader(loader) => {
                 tf("cli.error.unknown_server_loader", &[("loader", loader.as_str())])
@@ -137,21 +120,41 @@ impl CliError {
             Self::UnknownLoader(loader) => {
                 tf("cli.error.unknown_loader", &[("loader", loader.as_str())])
             }
-            #[cfg(feature = "self-update")]
-            Self::Update(error) => {
-                let detail = error.to_string();
-                tf("cli.error.update", &[("error", detail.as_str())])
-            }
-            Self::Gui(detail) => tf("cli.error.gui_failed", &[("error", detail.as_str())]),
-            Self::Usage { key, args, .. } => {
-                let args = args
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect::<Vec<_>>();
-                tf(key, &args)
-            }
+            other => other.wrapped_message(),
         }
     }
+
+    /// 其余变体都是「本地化模板 + 英文详情」的同一种模式，按 key 统一渲染。
+    fn wrapped_message(&self) -> String {
+        let (key, detail) = match self {
+            Self::Config(error) => ("cli.error.config", error.to_string()),
+            Self::Core(error) => ("cli.error.core", error.to_string()),
+            Self::Task(detail) => ("cli.error.task_failed", detail.clone()),
+            Self::Server(error) => ("cli.error.server", error.to_string()),
+            Self::Instance(error) => ("cli.error.instance", error.to_string()),
+            #[cfg(feature = "self-update")]
+            Self::Update(error) => ("cli.error.update", error.to_string()),
+            Self::Gui(detail) => ("cli.error.gui_failed", detail.clone()),
+            // 这些变体由 user_message 直接渲染，这里列出只为保持穷尽检查。
+            Self::Auth(_)
+            | Self::Launch(_)
+            | Self::Modrinth(_)
+            | Self::Usage { .. }
+            | Self::Game(_)
+            | Self::UnknownLoader(_)
+            | Self::UnknownServerLoader(_) => unreachable!("handled by user_message"),
+        };
+        tf(key, &[("error", detail.as_str())])
+    }
+}
+
+/// 渲染 Usage 错误的终端文案：把存储的参数对转成 tf 需要的 (&str, &str) 形式。
+fn usage_message(key: &'static str, args: &[(String, String)]) -> String {
+    let pairs = args
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect::<Vec<_>>();
+    tf(key, &pairs)
 }
 
 #[derive(Parser)]
@@ -527,10 +530,7 @@ impl From<ContentType> for modrinth::ProjectType {
 
 pub async fn run() -> Result<(), CliError> {
     logging::init();
-    let language = LauncherConfig::load()
-        .ok()
-        .and_then(|config| i18n::Language::from_code(&config.language))
-        .unwrap_or_else(i18n::Language::detect);
+    let language = detect_language();
     i18n::set_language(language);
     let command = Cli::parse().command;
     logging::info(&format!(
@@ -555,11 +555,24 @@ pub async fn run() -> Result<(), CliError> {
         Some(Command::Update(args)) => run_update(args).await,
         Some(Command::Gui) | None => gui::run().map_err(CliError::Gui),
     };
-    match &result {
+    log_command_outcome(&result);
+    result
+}
+
+/// 在解析参数之前选定终端语言：配置读取失败不应阻断命令执行，退回系统语言探测。
+fn detect_language() -> i18n::Language {
+    LauncherConfig::load()
+        .ok()
+        .and_then(|config| i18n::Language::from_code(&config.language))
+        .unwrap_or_else(i18n::Language::detect)
+}
+
+/// 把命令结果记入文件日志；错误本身的终端输出由入口统一处理。
+fn log_command_outcome(result: &Result<(), CliError>) {
+    match result {
         Ok(()) => logging::info("command finished successfully"),
         Err(error) => logging::error(error.code(), &error.log_detail()),
     }
-    result
 }
 
 fn command_name(command: &Option<Command>) -> &'static str {
@@ -679,19 +692,53 @@ async fn run_install(args: InstallArgs) -> Result<(), CliError> {
     let layout = config
         .layout_for_dir(&minecraft_dir)
         .unwrap_or(InstanceLayout::Version);
-    let java = args
-        .java
-        .or_else(|| configured_java(&config.java_path))
-        .or_else(|| get_java_executable().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("java"));
+    let java = resolve_java_override(args.java, &config).unwrap_or_else(|| PathBuf::from("java"));
     let loader = match args.loader {
         Some(name) => Some(parse_loader(&name, args.loader_version)?),
         None => None,
     };
-    // 核心库的下载走阻塞式 HTTP 客户端，放在阻塞线程池里执行，避免和异步运行时互相卡住
-    let install_dir = minecraft_dir.clone();
-    let install_version = version_id.clone();
-    let install_mirror = config.download_mirror.trim().to_owned();
+    let mirror = config.download_mirror.trim().to_owned();
+    let installed_version = install_version(&minecraft_dir, &version_id, loader, &java, &mirror).await?;
+    let name = args.name.as_deref().unwrap_or("");
+    let instance = instance::create_for_version(
+        &minecraft_dir,
+        &installed_version,
+        name,
+        layout,
+        "local",
+    )?;
+    // 显式指定 --minecraft-dir 时把目录登记下来，list/launch 才能直接看到。
+    config.register_dir(&minecraft_dir.display().to_string());
+    config.save()?;
+    logging::info(&format!(
+        "installed version {version_id} as instance {} in {}",
+        instance.id(),
+        minecraft_dir.display()
+    ));
+    let directory = minecraft_dir.display().to_string();
+    println!(
+        "{}",
+        tf(
+            "install.installed_into",
+            &[("name", version_id.as_str()), ("dir", directory.as_str())],
+        )
+    );
+    report_instance_created(&instance);
+    Ok(())
+}
+
+/// 核心库的下载走阻塞式 HTTP 客户端，放到阻塞线程池里执行，避免和异步运行时互相卡住。
+async fn install_version(
+    minecraft_dir: &Path,
+    version_id: &str,
+    loader: Option<LoaderSpec>,
+    java: &Path,
+    mirror: &str,
+) -> Result<String, CliError> {
+    let install_dir = minecraft_dir.to_path_buf();
+    let install_version = version_id.to_owned();
+    let java = java.to_path_buf();
+    let mirror = mirror.to_owned();
     let result = tokio::task::spawn_blocking(move || match loader {
         Some(loader) => {
             let mut printed = false;
@@ -713,7 +760,7 @@ async fn run_install(args: InstallArgs) -> Result<(), CliError> {
                 &install_version,
                 loader,
                 &java,
-                &install_mirror,
+                &mirror,
                 &mut reporter,
             );
             if printed {
@@ -721,47 +768,11 @@ async fn run_install(args: InstallArgs) -> Result<(), CliError> {
             }
             result
         }
-        None => install::install(&install_dir, &install_version, &install_mirror),
+        None => install::install(&install_dir, &install_version, &mirror),
     })
     .await
     .map_err(|error| CliError::Task(error.to_string()))??;
-    let name = args.name.as_deref().unwrap_or("");
-    let instance = instance::create_for_version(
-        &minecraft_dir,
-        &result.version_id,
-        name,
-        layout,
-        "local",
-    )?;
-    // 显式指定 --minecraft-dir 时把目录登记下来，list/launch 才能直接看到。
-    config.register_dir(&minecraft_dir.display().to_string());
-    config.save()?;
-    logging::info(&format!(
-        "installed version {version_id} as instance {} in {}",
-        instance.id(),
-        minecraft_dir.display()
-    ));
-    let directory = minecraft_dir.display().to_string();
-    println!(
-        "{}",
-        tf(
-            "install.installed_into",
-            &[("name", version_id.as_str()), ("dir", directory.as_str())],
-        )
-    );
-    let game_dir = instance.game_dir.display().to_string();
-    println!(
-        "{}",
-        tf(
-            "cli.instance.created",
-            &[
-                ("name", instance.display_name()),
-                ("id", instance.id()),
-                ("dir", game_dir.as_str()),
-            ],
-        )
-    );
-    Ok(())
+    Ok(result.version_id)
 }
 
 fn parse_layout(value: &str) -> Result<InstanceLayout, CliError> {
@@ -798,21 +809,9 @@ async fn run_server(args: ServerArgs) -> Result<(), CliError> {
 async fn run_server_install(args: ServerInstallArgs) -> Result<(), CliError> {
     let config = LauncherConfig::load()?;
     let loader = parse_server_loader(&args.loader)?;
-    let name = args
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_server_name(&args.version, loader));
-    let dir = match args.dir {
-        Some(dir) => dir,
-        None => server::default_dir(&name)?,
-    };
-    let java = args
-        .java
-        .or_else(|| configured_java(&config.java_path))
-        .or_else(|| get_java_executable().map(PathBuf::from));
+    let name = resolve_server_name(args.name.as_deref(), &args.version, loader);
+    let dir = resolve_server_dir(args.dir, &name)?;
+    let java = resolve_java_override(args.java, &config);
     let def = ServerDef {
         name: name.clone(),
         dir,
@@ -959,6 +958,21 @@ fn default_server_name(version: &str, loader: ServerLoader) -> String {
     }
 }
 
+/// --name 为空时由版本与加载器推导默认名，否则同名服务器在列表里无法区分。
+fn resolve_server_name(name: Option<&str>, version: &str, loader: ServerLoader) -> String {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_server_name(version, loader))
+}
+
+fn resolve_server_dir(dir: Option<PathBuf>, name: &str) -> Result<PathBuf, CliError> {
+    match dir {
+        Some(dir) => Ok(dir),
+        None => Ok(server::default_dir(name)?),
+    }
+}
+
 async fn run_instance(args: InstanceArgs) -> Result<(), CliError> {
     match args.action {
         InstanceAction::List => run_instance_list(),
@@ -997,19 +1011,24 @@ fn run_instance_create(
         layout,
         "local",
     )?;
-    let game_dir = created.game_dir.display().to_string();
+    report_instance_created(&created);
+    Ok(())
+}
+
+/// 输出「实例已创建」一行；install 与 instance create 共用同一文案格式。
+fn report_instance_created(instance: &instance::Instance) {
+    let game_dir = instance.game_dir.display().to_string();
     println!(
         "{}",
         tf(
             "cli.instance.created",
             &[
-                ("name", created.display_name()),
-                ("id", created.id()),
+                ("name", instance.display_name()),
+                ("id", instance.id()),
                 ("dir", game_dir.as_str()),
             ],
         )
     );
-    Ok(())
 }
 
 /// 扫描独立实例，以及未被任何实例覆盖的旧版本。
@@ -1082,56 +1101,14 @@ fn run_instance_remove(query: &str) -> Result<(), CliError> {
 async fn run_launch(args: LaunchArgs) -> Result<(), CliError> {
     validate_memory(args.memory)?;
     let config = LauncherConfig::load()?;
-    let minecraft_dir = resolve_minecraft_dir(args.minecraft_dir, &config)?;
+    // 后续 launch_from_* 还要借用 args，这里克隆目录而不是移动字段。
+    let minecraft_dir = resolve_minecraft_dir(args.minecraft_dir.clone(), &config)?;
     let managed = instance::find(&minecraft_dir, &args.version);
     let installed = install::installed_versions(&minecraft_dir)
         .map_err(|error| mc_launcher_core::LauncherError::Io { source: error })?;
     let (version_id, default_game_dir, java, isolate, memory_mb) = match managed {
-        Some(instance) => {
-            // 独立实例始终使用自己的游戏目录，隔离开关只对旧实例生效
-            let record = instance.record;
-            let java = match args.java.clone() {
-                Some(java) => Some(java),
-                None => configured_java(&record.java_path).or_else(|| configured_java(&config.java_path)),
-            };
-            let memory_mb = args.memory.unwrap_or_else(|| {
-                if record.memory_mb > 0 {
-                    record.memory_mb
-                } else {
-                    config.memory_mb
-                }
-            });
-            (
-                record.version_id,
-                Some(instance.game_dir),
-                java,
-                false,
-                memory_mb,
-            )
-        }
-        None => {
-            if !installed.iter().any(|id| id == &args.version) {
-                return Err(usage(
-                    "cli.error.version_not_installed",
-                    &[("version", args.version.as_str())],
-                ));
-            }
-            let java = match args.java.clone() {
-                Some(java) => Some(java),
-                None => configured_java(config.effective_java(&args.version)),
-            };
-            let isolate = if args.isolate {
-                true
-            } else if args.no_isolate {
-                false
-            } else {
-                config.effective_isolate(&args.version)
-            };
-            let memory_mb = args
-                .memory
-                .unwrap_or_else(|| config.effective_memory(&args.version));
-            (args.version.clone(), None, java, isolate, memory_mb)
-        }
+        Some(instance) => launch_from_instance(&args, &config, instance),
+        None => launch_from_version(&args, &config, &installed)?,
     };
     let game_dir = args.game_dir.clone().or(default_game_dir);
 
@@ -1174,6 +1151,62 @@ async fn run_launch(args: LaunchArgs) -> Result<(), CliError> {
         return Err(CliError::Game(status));
     }
     Ok(())
+}
+
+/// 托管实例的启动参数：独立实例始终使用自己的游戏目录，隔离开关只对旧版本生效。
+fn launch_from_instance(
+    args: &LaunchArgs,
+    config: &LauncherConfig,
+    instance: instance::Instance,
+) -> (String, Option<PathBuf>, Option<PathBuf>, bool, u32) {
+    let record = instance.record;
+    let java = match args.java.clone() {
+        Some(java) => Some(java),
+        None => configured_java(&record.java_path).or_else(|| configured_java(&config.java_path)),
+    };
+    let memory_mb = args.memory.unwrap_or_else(|| {
+        if record.memory_mb > 0 {
+            record.memory_mb
+        } else {
+            config.memory_mb
+        }
+    });
+    (
+        record.version_id,
+        Some(instance.game_dir),
+        java,
+        false,
+        memory_mb,
+    )
+}
+
+/// 旧版本（非托管实例）的启动参数；版本必须已安装在目录中。
+fn launch_from_version(
+    args: &LaunchArgs,
+    config: &LauncherConfig,
+    installed: &[String],
+) -> Result<(String, Option<PathBuf>, Option<PathBuf>, bool, u32), CliError> {
+    if !installed.iter().any(|id| id == &args.version) {
+        return Err(usage(
+            "cli.error.version_not_installed",
+            &[("version", args.version.as_str())],
+        ));
+    }
+    let java = match args.java.clone() {
+        Some(java) => Some(java),
+        None => configured_java(config.effective_java(&args.version)),
+    };
+    let isolate = if args.isolate {
+        true
+    } else if args.no_isolate {
+        false
+    } else {
+        config.effective_isolate(&args.version)
+    };
+    let memory_mb = args
+        .memory
+        .unwrap_or_else(|| config.effective_memory(&args.version));
+    Ok((args.version.clone(), None, java, isolate, memory_mb))
 }
 
 /// Print the versions installed in the active Minecraft directory.
@@ -1286,36 +1319,7 @@ async fn run_download(args: DownloadArgs) -> Result<(), CliError> {
         return Err(usage("cli.error.mods_loader", &[]));
     }
 
-    let target = match args.target {
-        Some(dir) => dir,
-        None => {
-            let config = LauncherConfig::load()?;
-            let base = resolve_minecraft_dir(args.minecraft_dir, &config)?;
-            let isolate = args
-                .instance
-                .as_deref()
-                .map_or(config.isolate, |instance| config.effective_isolate(instance));
-            let game_dir = match args.instance.as_deref() {
-                Some(instance) if isolate => base.join("versions").join(instance),
-                _ => base,
-            };
-            match kind {
-                modrinth::ProjectType::Mod => game_dir.join("mods"),
-                modrinth::ProjectType::ResourcePack => game_dir.join("resourcepacks"),
-                modrinth::ProjectType::ShaderPack => game_dir.join("shaderpacks"),
-                modrinth::ProjectType::DataPack => {
-                    let world = args.world.as_deref().map(str::trim).unwrap_or("");
-                    if world.is_empty() {
-                        return Err(usage("cli.error.datapack_world", &[]));
-                    }
-                    game_dir.join("saves").join(world).join("datapacks")
-                }
-                modrinth::ProjectType::Modpack => {
-                    return Err(usage("cli.error.modpack_command", &[]));
-                }
-            }
-        }
-    };
+    let target = download_target(&args, kind)?;
 
     let outcome = match kind {
         modrinth::ProjectType::Mod => {
@@ -1350,17 +1354,42 @@ async fn run_download(args: DownloadArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// 没有 --target 时按内容类型推导落盘目录；实例开启版本隔离时写入 versions/<id>。
+fn download_target(args: &DownloadArgs, kind: modrinth::ProjectType) -> Result<PathBuf, CliError> {
+    if let Some(dir) = args.target.as_ref() {
+        return Ok(dir.clone());
+    }
+    let config = LauncherConfig::load()?;
+    // 这里只读取路径，克隆以免把 args.minecraft_dir 移出后无法再借用其它字段。
+    let base = resolve_minecraft_dir(args.minecraft_dir.clone(), &config)?;
+    let isolate = args
+        .instance
+        .as_deref()
+        .map_or(config.isolate, |instance| config.effective_isolate(instance));
+    let game_dir = match args.instance.as_deref() {
+        Some(instance) if isolate => base.join("versions").join(instance),
+        _ => base,
+    };
+    match kind {
+        modrinth::ProjectType::Mod => Ok(game_dir.join("mods")),
+        modrinth::ProjectType::ResourcePack => Ok(game_dir.join("resourcepacks")),
+        modrinth::ProjectType::ShaderPack => Ok(game_dir.join("shaderpacks")),
+        modrinth::ProjectType::DataPack => {
+            let world = args.world.as_deref().map(str::trim).unwrap_or("");
+            if world.is_empty() {
+                return Err(usage("cli.error.datapack_world", &[]));
+            }
+            Ok(game_dir.join("saves").join(world).join("datapacks"))
+        }
+        modrinth::ProjectType::Modpack => Err(usage("cli.error.modpack_command", &[])),
+    }
+}
+
 async fn run_modpack(args: ModpackArgs) -> Result<(), CliError> {
     match args.action {
         ModpackAction::Install(args) => run_modpack_install(args).await,
         ModpackAction::Info { file } => {
-            if !file.exists() {
-                let path = file.display().to_string();
-                return Err(usage(
-                    "cli.error.modpack_file_not_found",
-                    &[("path", path.as_str())],
-                ));
-            }
+            ensure_modpack_file(&file)?;
             let pack = modpack::inspect(&file)
                 .await
                 .map_err(|error| CliError::Task(error.to_string()))?;
@@ -1403,38 +1432,16 @@ async fn run_modpack(args: ModpackArgs) -> Result<(), CliError> {
 }
 
 async fn run_modpack_install(args: ModpackInstallArgs) -> Result<(), CliError> {
-    if !args.file.exists() {
-        let path = args.file.display().to_string();
-        return Err(usage(
-            "cli.error.modpack_file_not_found",
-            &[("path", path.as_str())],
-        ));
-    }
+    ensure_modpack_file(&args.file)?;
     logging::info(&format!("installing modpack {}", args.file.display()));
     let mut config = LauncherConfig::load()?;
     let minecraft_dir = resolve_minecraft_dir(args.minecraft_dir, &config)?;
     let layout = config
         .layout_for_dir(&minecraft_dir)
         .unwrap_or(InstanceLayout::Version);
-    let java = args
-        .java
-        .or_else(|| configured_java(&config.java_path))
-        .or_else(|| get_java_executable().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("java"));
+    let java = resolve_java_override(args.java, &config).unwrap_or_else(|| PathBuf::from("java"));
     let mirror = config.download_mirror.trim().to_owned();
-    let name = args
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            args.file
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "modpack".to_owned());
+    let name = modpack_instance_name(args.name.as_deref(), &args.file);
     let instance_id = instance::unique_id(&minecraft_dir, &name);
     let game_dir = (layout == InstanceLayout::Instance).then(|| {
         minecraft_dir
@@ -1482,6 +1489,12 @@ async fn run_modpack_install(args: ModpackInstallArgs) -> Result<(), CliError> {
         created.id(),
         minecraft_dir.display()
     ));
+    print_modpack_install_report(&report);
+    Ok(())
+}
+
+/// 打印整合包安装结果；只有存在被跳过的可选文件时才追加提示。
+fn print_modpack_install_report(report: &modpack::InstallReport) {
     println!(
         "{}",
         tf("modpack.installed", &[("version", report.version_id.as_str())])
@@ -1505,7 +1518,6 @@ async fn run_modpack_install(args: ModpackInstallArgs) -> Result<(), CliError> {
     }
     let game_dir = report.game_dir.display().to_string();
     println!("{}", tf("common.saved_to", &[("path", game_dir.as_str())]));
-    Ok(())
 }
 
 #[cfg(feature = "self-update")]
@@ -1579,125 +1591,28 @@ fn validate_java_path(path: &Path) -> Result<(), CliError> {
 fn run_config(action: ConfigAction) -> Result<(), CliError> {
     let mut config = LauncherConfig::load()?;
     match action {
-        ConfigAction::Show => {
-            let path = config::path()?;
-            let path = path.display().to_string();
-            println!("{}", tf("cli.config.file", &[("path", path.as_str())]));
-            let java = if config.java_path.trim().is_empty() {
-                t("settings.java.auto")
-            } else {
-                config.java_path.trim()
-            };
-            println!("{}", tf("cli.config.java_path", &[("path", java)]));
-            let memory = memory_label(config.memory_mb);
-            println!(
-                "{}",
-                tf("cli.config.memory", &[("memory", memory.as_str())])
-            );
-            if !config.java_versions.is_empty() {
-                println!("{}", t("cli.java.known"));
-                for path in &config.java_versions {
-                    println!("  {path}");
-                }
-            }
-            println!("{}", tf("common.version_isolation", &[("value", yes_no(config.isolate))]));
-            print_dirs(&config);
-        }
+        ConfigAction::Show => run_config_show(&config),
         ConfigAction::Set {
             minecraft_dir,
             java,
             isolate,
             no_isolate,
             memory,
-        } => {
-            validate_memory(memory)?;
-            if let Some(dir) = minecraft_dir {
-                config.select_dir(&dir.display().to_string());
-            }
-            if let Some(java) = java {
-                validate_java_path(&java)?;
-                config.java_path = java.display().to_string();
-            }
-            if isolate {
-                config.isolate = true;
-            } else if no_isolate {
-                config.isolate = false;
-            }
-            if let Some(memory) = memory {
-                config.memory_mb = memory;
-            }
-            let path = config.save()?;
-            let path = path.display().to_string();
-            println!("{}", tf("common.config_saved", &[("path", path.as_str())]));
-        }
+        } => run_config_set(
+            &mut config,
+            minecraft_dir,
+            java,
+            isolate,
+            no_isolate,
+            memory,
+        ),
         ConfigAction::Dir {
             add,
             use_dir,
             remove,
             name,
             layout,
-        } => {
-            let layout = match layout {
-                Some(value) => Some(parse_layout(&value)?),
-                None => None,
-            };
-            let selected = [add.is_some(), use_dir.is_some(), remove.is_some()]
-                .iter()
-                .filter(|chosen| **chosen)
-                .count();
-            if selected > 1 {
-                return Err(usage("cli.dir.one_action", &[]));
-            }
-            if name.is_some() && add.is_none() && use_dir.is_none() {
-                return Err(usage("cli.dir.name_requires_target", &[]));
-            }
-            if let Some(path) = add {
-                if !path.is_dir() {
-                    let text = path.display().to_string();
-                    return Err(usage(
-                        "cli.error.directory_not_found",
-                        &[("path", text.as_str())],
-                    ));
-                }
-                let path = path.display().to_string();
-                config.select_dir_with_layout(
-                    &path,
-                    layout.unwrap_or(InstanceLayout::Version),
-                );
-                if let Some(name) = name {
-                    if let Some(dir) = config.active_dir_mut() {
-                        dir.name = name;
-                    }
-                }
-            } else if let Some(path) = use_dir {
-                let path = path.display().to_string();
-                let index = config.dir_index(&path).ok_or_else(|| {
-                    usage("cli.dir.not_found", &[("path", path.as_str())])
-                })?;
-                config.active_minecraft_dir = config.minecraft_dirs[index].path.clone();
-                if let Some(layout) = layout {
-                    config.minecraft_dirs[index].layout = layout;
-                }
-                if let Some(name) = name {
-                    config.minecraft_dirs[index].name = name;
-                }
-            } else if let Some(path) = remove {
-                let path = path.display().to_string();
-                let index = config.dir_index(&path).ok_or_else(|| {
-                    usage("cli.dir.not_found", &[("path", path.as_str())])
-                })?;
-                if config.minecraft_dirs.len() <= 1 {
-                    return Err(usage("cli.dir.keep_one", &[]));
-                }
-                config.minecraft_dirs.remove(index);
-            } else {
-                print_dirs(&config);
-                return Ok(());
-            }
-            let path = config.save()?;
-            let path = path.display().to_string();
-            println!("{}", tf("common.config_saved", &[("path", path.as_str())]));
-        }
+        } => run_config_dir(&mut config, add, use_dir, remove, name, layout),
         ConfigAction::Instance {
             version,
             global,
@@ -1705,82 +1620,279 @@ fn run_config(action: ConfigAction) -> Result<(), CliError> {
             no_isolate,
             java,
             memory,
-        } => {
-            // 实例覆盖只作用于当前目录，避免不同目录下的同名版本互相影响
-            validate_memory(memory)?;
-            if config.minecraft_dirs.is_empty() {
-                config.select_dir(config::DEFAULT_MINECRAFT_DIR);
-            }
-            let minecraft_dir = resolve_minecraft_dir(None, &config)?;
-            if let Some(instance) = instance::find(&minecraft_dir, &version) {
-                if !global && !isolate && !no_isolate && java.is_none() && memory.is_none() {
-                    return Err(usage("cli.error.instance_flags", &[]));
-                }
-                let mut record = instance.record;
-                if global {
-                    record.java_path.clear();
-                    record.memory_mb = 0;
-                } else {
-                    // 独立实例始终使用自己的游戏目录，隔离开关不再适用
-                    if let Some(java) = java {
-                        validate_java_path(&java)?;
-                        record.java_path = java.display().to_string();
-                    }
-                    if let Some(memory) = memory {
-                        record.memory_mb = memory;
-                    }
-                }
-                instance::save(&minecraft_dir, &record)?;
-                let path = instance::record_path(&minecraft_dir, &record.id);
-                println!(
-                    "{}",
-                    tf(
-                        "cli.config.instance_saved",
-                        &[("instance", version.as_str()), ("path", path.display().to_string().as_str())],
-                    )
-                );
-                return Ok(());
-            }
-            let dir = config
-                .active_dir_mut()
-                .expect("a minecraft directory exists after select_dir");
-            if global {
-                dir.instances.insert(
-                    version.clone(),
-                    InstanceConfig {
-                        use_global: true,
-                        ..Default::default()
-                    },
-                );
-            } else {
-                if !isolate && !no_isolate && java.is_none() && memory.is_none() {
-                    return Err(usage("cli.error.instance_flags", &[]));
-                }
-                let entry = dir.instances.entry(version.clone()).or_default();
-                entry.use_global = false;
-                if isolate {
-                    entry.isolate = true;
-                } else if no_isolate {
-                    entry.isolate = false;
-                }
-                if let Some(java) = java {
-                    validate_java_path(&java)?;
-                    entry.java_path = java.display().to_string();
-                }
-                if let Some(memory) = memory {
-                    entry.memory_mb = memory;
-                }
-            }
-            let path = config.save()?;
-            let path = path.display().to_string();
-            println!(
-                "{}",
-                tf(
-                    "cli.config.instance_saved",
-                    &[("instance", version.as_str()), ("path", path.as_str())],
-                )
-            );
+        } => run_config_instance(&mut config, version, global, isolate, no_isolate, java, memory),
+    }
+}
+
+/// 打印全局配置与已登记的目录。
+fn run_config_show(config: &LauncherConfig) -> Result<(), CliError> {
+    let path = config::path()?;
+    let path = path.display().to_string();
+    println!("{}", tf("cli.config.file", &[("path", path.as_str())]));
+    let java = if config.java_path.trim().is_empty() {
+        t("settings.java.auto")
+    } else {
+        config.java_path.trim()
+    };
+    println!("{}", tf("cli.config.java_path", &[("path", java)]));
+    let memory = memory_label(config.memory_mb);
+    println!(
+        "{}",
+        tf("cli.config.memory", &[("memory", memory.as_str())])
+    );
+    if !config.java_versions.is_empty() {
+        println!("{}", t("cli.java.known"));
+        for path in &config.java_versions {
+            println!("  {path}");
         }
+    }
+    println!("{}", tf("common.version_isolation", &[("value", yes_no(config.isolate))]));
+    print_dirs(config);
+    Ok(())
+}
+
+/// 更新全局项；只有显式传入的字段才会被修改。
+fn run_config_set(
+    config: &mut LauncherConfig,
+    minecraft_dir: Option<PathBuf>,
+    java: Option<PathBuf>,
+    isolate: bool,
+    no_isolate: bool,
+    memory: Option<u32>,
+) -> Result<(), CliError> {
+    validate_memory(memory)?;
+    if let Some(dir) = minecraft_dir {
+        config.select_dir(&dir.display().to_string());
+    }
+    if let Some(java) = java {
+        validate_java_path(&java)?;
+        config.java_path = java.display().to_string();
+    }
+    if isolate {
+        config.isolate = true;
+    } else if no_isolate {
+        config.isolate = false;
+    }
+    if let Some(memory) = memory {
+        config.memory_mb = memory;
+    }
+    let path = config.save()?;
+    let path = path.display().to_string();
+    println!("{}", tf("common.config_saved", &[("path", path.as_str())]));
+    Ok(())
+}
+
+/// 管理已登记的目录；add / use / remove 三种动作互斥。
+fn run_config_dir(
+    config: &mut LauncherConfig,
+    add: Option<PathBuf>,
+    use_dir: Option<PathBuf>,
+    remove: Option<PathBuf>,
+    name: Option<String>,
+    layout: Option<String>,
+) -> Result<(), CliError> {
+    let layout = match layout {
+        Some(value) => Some(parse_layout(&value)?),
+        None => None,
+    };
+    let selected = [add.is_some(), use_dir.is_some(), remove.is_some()]
+        .iter()
+        .filter(|chosen| **chosen)
+        .count();
+    if selected > 1 {
+        return Err(usage("cli.dir.one_action", &[]));
+    }
+    if name.is_some() && add.is_none() && use_dir.is_none() {
+        return Err(usage("cli.dir.name_requires_target", &[]));
+    }
+    if let Some(path) = add {
+        config_dir_add(config, &path, layout, name)?;
+    } else if let Some(path) = use_dir {
+        config_dir_use(config, &path, layout, name)?;
+    } else if let Some(path) = remove {
+        config_dir_remove(config, &path)?;
+    } else {
+        print_dirs(config);
+        return Ok(());
+    }
+    let path = config.save()?;
+    let path = path.display().to_string();
+    println!("{}", tf("common.config_saved", &[("path", path.as_str())]));
+    Ok(())
+}
+
+/// 登记新目录并设为活动；--name 只写到活动目录。
+fn config_dir_add(
+    config: &mut LauncherConfig,
+    path: &Path,
+    layout: Option<InstanceLayout>,
+    name: Option<String>,
+) -> Result<(), CliError> {
+    if !path.is_dir() {
+        let text = path.display().to_string();
+        return Err(usage(
+            "cli.error.directory_not_found",
+            &[("path", text.as_str())],
+        ));
+    }
+    let text = path.display().to_string();
+    config.select_dir_with_layout(&text, layout.unwrap_or(InstanceLayout::Version));
+    if let Some(name) = name {
+        if let Some(dir) = config.active_dir_mut() {
+            dir.name = name;
+        }
+    }
+    Ok(())
+}
+
+/// 把已登记的目录设为活动，并可顺带更新布局与显示名称。
+fn config_dir_use(
+    config: &mut LauncherConfig,
+    path: &Path,
+    layout: Option<InstanceLayout>,
+    name: Option<String>,
+) -> Result<(), CliError> {
+    let text = path.display().to_string();
+    let index = config
+        .dir_index(&text)
+        .ok_or_else(|| usage("cli.dir.not_found", &[("path", text.as_str())]))?;
+    config.active_minecraft_dir = config.minecraft_dirs[index].path.clone();
+    if let Some(layout) = layout {
+        config.minecraft_dirs[index].layout = layout;
+    }
+    if let Some(name) = name {
+        config.minecraft_dirs[index].name = name;
+    }
+    Ok(())
+}
+
+/// 移除目录登记；至少保留一个目录。
+fn config_dir_remove(config: &mut LauncherConfig, path: &Path) -> Result<(), CliError> {
+    let text = path.display().to_string();
+    let index = config
+        .dir_index(&text)
+        .ok_or_else(|| usage("cli.dir.not_found", &[("path", text.as_str())]))?;
+    if config.minecraft_dirs.len() <= 1 {
+        return Err(usage("cli.dir.keep_one", &[]));
+    }
+    config.minecraft_dirs.remove(index);
+    Ok(())
+}
+
+/// 使用全局配置或为单个实例设置覆盖；托管实例与旧版本的存储位置不同。
+fn run_config_instance(
+    config: &mut LauncherConfig,
+    version: String,
+    global: bool,
+    isolate: bool,
+    no_isolate: bool,
+    java: Option<PathBuf>,
+    memory: Option<u32>,
+) -> Result<(), CliError> {
+    // 实例覆盖只作用于当前目录，避免不同目录下的同名版本互相影响
+    validate_memory(memory)?;
+    if config.minecraft_dirs.is_empty() {
+        config.select_dir(config::DEFAULT_MINECRAFT_DIR);
+    }
+    let minecraft_dir = resolve_minecraft_dir(None, config)?;
+    if let Some(instance) = instance::find(&minecraft_dir, &version) {
+        if !global && !isolate && !no_isolate && java.is_none() && memory.is_none() {
+            return Err(usage("cli.error.instance_flags", &[]));
+        }
+        return save_instance_record(
+            &minecraft_dir,
+            &version,
+            instance.record,
+            global,
+            java,
+            memory,
+        );
+    }
+    let dir = config
+        .active_dir_mut()
+        .expect("a minecraft directory exists after select_dir");
+    if global {
+        dir.instances.insert(
+            version.clone(),
+            InstanceConfig {
+                use_global: true,
+                ..Default::default()
+            },
+        );
+    } else {
+        save_version_override(dir, &version, isolate, no_isolate, java, memory)?;
+    }
+    let path = config.save()?;
+    let path = path.display().to_string();
+    println!(
+        "{}",
+        tf(
+            "cli.config.instance_saved",
+            &[("instance", version.as_str()), ("path", path.as_str())],
+        )
+    );
+    Ok(())
+}
+
+/// 写回托管实例的覆盖项；--global 清空覆盖回到全局配置。
+fn save_instance_record(
+    minecraft_dir: &Path,
+    version: &str,
+    mut record: instance::InstanceRecord,
+    global: bool,
+    java: Option<PathBuf>,
+    memory: Option<u32>,
+) -> Result<(), CliError> {
+    if global {
+        record.java_path.clear();
+        record.memory_mb = 0;
+    } else {
+        // 独立实例始终使用自己的游戏目录，隔离开关不再适用
+        if let Some(java) = java {
+            validate_java_path(&java)?;
+            record.java_path = java.display().to_string();
+        }
+        if let Some(memory) = memory {
+            record.memory_mb = memory;
+        }
+    }
+    instance::save(minecraft_dir, &record)?;
+    let path = instance::record_path(minecraft_dir, &record.id);
+    println!(
+        "{}",
+        tf(
+            "cli.config.instance_saved",
+            &[("instance", version), ("path", path.display().to_string().as_str())],
+        )
+    );
+    Ok(())
+}
+
+/// 写回全局配置里的版本覆盖（旧版本）；至少要指定一项具体配置。
+fn save_version_override(
+    dir: &mut config::MinecraftDirConfig,
+    version: &str,
+    isolate: bool,
+    no_isolate: bool,
+    java: Option<PathBuf>,
+    memory: Option<u32>,
+) -> Result<(), CliError> {
+    if !isolate && !no_isolate && java.is_none() && memory.is_none() {
+        return Err(usage("cli.error.instance_flags", &[]));
+    }
+    let entry = dir.instances.entry(version.to_owned()).or_default();
+    entry.use_global = false;
+    if isolate {
+        entry.isolate = true;
+    } else if no_isolate {
+        entry.isolate = false;
+    }
+    if let Some(java) = java {
+        validate_java_path(&java)?;
+        entry.java_path = java.display().to_string();
+    }
+    if let Some(memory) = memory {
+        entry.memory_mb = memory;
     }
     Ok(())
 }
@@ -1788,6 +1900,37 @@ fn run_config(action: ConfigAction) -> Result<(), CliError> {
 fn configured_java(value: &str) -> Option<PathBuf> {
     let value = value.trim();
     (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
+/// install 系列命令共用的 Java 选择顺序：命令行覆盖 → 全局配置 → 系统探测。
+fn resolve_java_override(java: Option<PathBuf>, config: &LauncherConfig) -> Option<PathBuf> {
+    java.or_else(|| configured_java(&config.java_path))
+        .or_else(|| get_java_executable().map(PathBuf::from))
+}
+
+/// modpack info 与 install 共用同一条「压缩包不存在」错误文案。
+fn ensure_modpack_file(file: &Path) -> Result<(), CliError> {
+    if file.exists() {
+        return Ok(());
+    }
+    let path = file.display().to_string();
+    Err(usage(
+        "cli.error.modpack_file_not_found",
+        &[("path", path.as_str())],
+    ))
+}
+
+/// 整合包实例名优先取 --name，其次压缩包文件名，最后回退固定名称。
+fn modpack_instance_name(name: Option<&str>, file: &Path) -> String {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            file.file_stem()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "modpack".to_owned())
 }
 
 fn validate_memory(memory: Option<u32>) -> Result<(), CliError> {
@@ -1839,65 +1982,73 @@ fn print_dirs(config: &LauncherConfig) {
     println!("{}", t("cli.config.dirs"));
     let active = config.active_index();
     for (index, dir) in config.minecraft_dirs.iter().enumerate() {
-        let path = dir.path.trim();
-        let name = dir.name.trim();
-        let layout = match dir.layout {
-            InstanceLayout::Version => "version",
-            InstanceLayout::Instance => "instance",
-        };
-        let label = if name.is_empty() {
-            format!("{path}  [{layout}]")
-        } else {
-            format!("{name}  ({path})  [{layout}]")
-        };
-        let marker = if active == Some(index) {
-            t("cli.config.dir_active")
-        } else {
-            ""
-        };
+        print_dir_entry(index, active, dir);
+    }
+}
+
+fn print_dir_entry(index: usize, active: Option<usize>, dir: &config::MinecraftDirConfig) {
+    let path = dir.path.trim();
+    let name = dir.name.trim();
+    let layout = match dir.layout {
+        InstanceLayout::Version => "version",
+        InstanceLayout::Instance => "instance",
+    };
+    let label = if name.is_empty() {
+        format!("{path}  [{layout}]")
+    } else {
+        format!("{name}  ({path})  [{layout}]")
+    };
+    let marker = if active == Some(index) {
+        t("cli.config.dir_active")
+    } else {
+        ""
+    };
+    println!(
+        "{}",
+        tf(
+            "cli.config.dir_item",
+            &[("label", label.as_str()), ("active", marker)],
+        )
+    );
+    if dir.instances.is_empty() {
+        return;
+    }
+    println!("{}", t("cli.config.overrides"));
+    for (id, entry) in &dir.instances {
+        print_instance_entry(id, entry);
+    }
+}
+
+fn print_instance_entry(id: &str, entry: &InstanceConfig) {
+    if entry.use_global {
         println!(
             "{}",
-            tf(
-                "cli.config.dir_item",
-                &[("label", label.as_str()), ("active", marker)],
-            )
+            tf("cli.config.instance_global", &[("instance", id)])
         );
-        if dir.instances.is_empty() {
-            continue;
-        }
-        println!("{}", t("cli.config.overrides"));
-        for (id, entry) in &dir.instances {
-            if entry.use_global {
-                println!(
-                    "{}",
-                    tf("cli.config.instance_global", &[("instance", id.as_str())])
-                );
-            } else {
-                let java = if entry.java_path.trim().is_empty() {
-                    t("common.global_paren").to_owned()
-                } else {
-                    entry.java_path.trim().to_owned()
-                };
-                let memory = if entry.memory_mb == 0 {
-                    t("common.global_paren").to_owned()
-                } else {
-                    memory_label(entry.memory_mb)
-                };
-                println!(
-                    "{}",
-                    tf(
-                        "cli.config.instance_detail",
-                        &[
-                            ("instance", id.as_str()),
-                            ("isolate", yes_no(entry.isolate)),
-                            ("java", java.as_str()),
-                            ("memory", memory.as_str()),
-                        ],
-                    )
-                );
-            }
-        }
+        return;
     }
+    let java = if entry.java_path.trim().is_empty() {
+        t("common.global_paren").to_owned()
+    } else {
+        entry.java_path.trim().to_owned()
+    };
+    let memory = if entry.memory_mb == 0 {
+        t("common.global_paren").to_owned()
+    } else {
+        memory_label(entry.memory_mb)
+    };
+    println!(
+        "{}",
+        tf(
+            "cli.config.instance_detail",
+            &[
+                ("instance", id),
+                ("isolate", yes_no(entry.isolate)),
+                ("java", java.as_str()),
+                ("memory", memory.as_str()),
+            ],
+        )
+    );
 }
 
 fn print_accounts(auth: &Auth) -> Result<(), AuthError> {

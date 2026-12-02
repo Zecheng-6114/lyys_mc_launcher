@@ -308,6 +308,57 @@ fn content_is_cached(path: &Path, size: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == size)
 }
 
+/// 缓存命中但目标不是同一份内容时，用缓存覆盖目标。
+fn copy_cached_content(source: &Path, file: &ModFile, target: &Path) -> Result<(), ModrinthError> {
+    if !content_is_cached(target, file.size) {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, target)?;
+    }
+    Ok(())
+}
+
+/// 缓存命中时把文件复制到目标并汇报完成进度，返回是否已处理。
+fn copy_from_cache(
+    cache: Option<&Path>,
+    file: &ModFile,
+    target: &Path,
+    progress: &mut (dyn FnMut(ContentProgress) + Send),
+) -> Result<bool, ModrinthError> {
+    let Some(path) = cache.filter(|path| content_is_cached(path, file.size)) else {
+        return Ok(false);
+    };
+    copy_cached_content(path, file, target)?;
+    progress(ContentProgress {
+        filename: file.filename.clone(),
+        downloaded: file.size,
+        total: file.size,
+    });
+    Ok(true)
+}
+
+/// 缓存用临时名加原子改名写入，避免并发任务读到半截文件。
+fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<(), ModrinthError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("file");
+    let seq = CONTENT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!("{stem}.{}.{seq}.part", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    let _ = std::fs::rename(&temp, path);
+    Ok(())
+}
+
+fn write_target_file(target: &Path, bytes: &[u8]) -> Result<(), ModrinthError> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(target, bytes)?;
+    Ok(())
+}
+
 /// 取回内容文件写入 `target`：优先复用缓存目录，未命中时下载并回写缓存。
 async fn fetch_to_target(
     client: &reqwest::Client,
@@ -317,40 +368,119 @@ async fn fetch_to_target(
     progress: &mut (dyn FnMut(ContentProgress) + Send),
 ) -> Result<(), ModrinthError> {
     let cache = content_cache_path(version_id, &file.filename);
-    if let Some(path) = cache.as_deref().filter(|path| content_is_cached(path, file.size)) {
-        if !content_is_cached(target, file.size) {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(path, target)?;
-        }
-        progress(ContentProgress {
-            filename: file.filename.clone(),
-            downloaded: file.size,
-            total: file.size,
-        });
+    if copy_from_cache(cache.as_deref(), file, target, &mut *progress)? {
         return Ok(());
     }
-    let bytes = download_bytes(client, file, progress).await?;
+    let bytes = download_bytes(client, file, &mut *progress).await?;
     if let Some(path) = &cache {
-        // 缓存用临时名加原子改名写入，避免并发任务读到半截文件
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("file");
-        let seq = CONTENT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!("{stem}.{}.{seq}.part", std::process::id()));
-        std::fs::write(&temp, &bytes)?;
-        let _ = std::fs::rename(&temp, path);
+        write_cache_file(path, &bytes)?;
     }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(target, &bytes)?;
+    write_target_file(target, &bytes)?;
     Ok(())
 }
 
 static CONTENT_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 前置优先用作者指定的版本，拿不到再退回当前游戏版本下的最新兼容版本。
+async fn resolve_version(
+    client: &reqwest::Client,
+    project_id: &str,
+    pinned: Option<&str>,
+    game_version: &str,
+    loader: &str,
+) -> Result<Option<ModVersion>, ModrinthError> {
+    if let Some(version_id) = pinned {
+        if let Ok(version) = fetch_version(client, version_id).await {
+            return Ok(Some(version));
+        }
+    }
+    Ok(fetch_versions(client, project_id, game_version, Some(loader))
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// 取出版本的主文件；没有主文件标记时退回第一个，`None` 表示版本不含文件。
+fn take_primary_file(files: &mut Vec<ModFile>) -> Option<ModFile> {
+    match files.iter().position(|file| file.primary) {
+        Some(index) => Some(files.remove(index)),
+        None if files.is_empty() => None,
+        None => Some(files.remove(0)),
+    }
+}
+
+/// 一次依赖链安装共享的客户端与目标信息，避免辅助函数参数过多。
+struct InstallScope<'a> {
+    client: &'a reqwest::Client,
+    game_version: &'a str,
+    loader: &'a str,
+    mods_dir: &'a Path,
+}
+
+/// 处理队列中的一个项目：下载主文件并返回它和需要继续安装的前置。
+///
+/// 返回 `None` 表示作为前置安装时找不到可用版本或文件，由调用方计入跳过列表。
+async fn install_project(
+    scope: &InstallScope<'_>,
+    project_id: &str,
+    auto: bool,
+    pinned: Option<&str>,
+    progress: &mut (dyn FnMut(ContentProgress) + Send),
+) -> Result<Option<(InstalledMod, Vec<(String, Option<String>)>)>, ModrinthError> {
+    let Some(mut version) = resolve_version(
+        scope.client,
+        project_id,
+        pinned,
+        scope.game_version,
+        scope.loader,
+    )
+    .await?
+    else {
+        if auto {
+            return Ok(None);
+        }
+        return Err(ModrinthError::NoCompatibleVersion(project_id.to_owned()));
+    };
+    let Some(file) = take_primary_file(&mut version.files) else {
+        if auto {
+            return Ok(None);
+        }
+        return Err(ModrinthError::NoFile(project_id.to_owned()));
+    };
+
+    let filename = sanitize_filename(&file.filename);
+    fetch_to_target(
+        scope.client,
+        &file,
+        &version.id,
+        &scope.mods_dir.join(&filename),
+        &mut *progress,
+    )
+    .await?;
+
+    let required: Vec<(String, Option<String>)> = version
+        .dependencies
+        .iter()
+        .filter(|dependency| dependency.dependency_type == "required")
+        .filter_map(|dependency| {
+            dependency
+                .project_id
+                .clone()
+                .map(|project| (project, dependency.version_id.clone()))
+        })
+        .collect();
+    let installed = InstalledMod {
+        project_id: project_id.to_owned(),
+        filename,
+        version_id: version.id,
+        version_number: version.version_number,
+        dependencies: required
+            .iter()
+            .map(|(dependency, _)| dependency.clone())
+            .collect(),
+    };
+    Ok(Some((installed, required)))
+}
 
 /// Install `project` together with its required dependencies into `mods_dir`.
 pub async fn install_with_dependencies(
@@ -362,6 +492,12 @@ pub async fn install_with_dependencies(
 ) -> Result<InstallOutcome, ModrinthError> {
     let client = client()?;
     std::fs::create_dir_all(mods_dir)?;
+    let scope = InstallScope {
+        client: &client,
+        game_version,
+        loader,
+        mods_dir,
+    };
     let mut installed = Vec::new();
     let mut skipped = Vec::new();
     let mut visited = HashSet::new();
@@ -377,71 +513,20 @@ pub async fn install_with_dependencies(
             break;
         }
 
-        // 前置优先用作者指定的版本，拿不到再退回当前游戏版本下的最新兼容版本
-        let version = match pinned {
-            Some(version_id) => fetch_version(&client, &version_id).await.ok(),
-            None => None,
-        };
-        let version = match version {
-            Some(version) => Some(version),
-            None => fetch_versions(&client, &project_id, game_version, Some(loader))
-                .await?
-                .into_iter()
-                .next(),
-        };
-        let Some(version) = version else {
-            if auto {
-                skipped.push(project_id);
-                continue;
-            }
-            return Err(ModrinthError::NoCompatibleVersion(project_id));
-        };
-
-        let mut files = version.files;
-        let file = match files.iter().position(|file| file.primary) {
-            Some(index) => files.remove(index),
-            None if files.is_empty() => {
-                if auto {
-                    skipped.push(project_id);
-                    continue;
-                }
-                return Err(ModrinthError::NoFile(project_id));
-            }
-            None => files.remove(0),
-        };
-
-        let filename = sanitize_filename(&file.filename);
-        fetch_to_target(
-            &client,
-            &file,
-            &version.id,
-            &mods_dir.join(&filename),
+        let Some((mod_info, dependencies)) = install_project(
+            &scope,
+            &project_id,
+            auto,
+            pinned.as_deref(),
             &mut *progress,
         )
-        .await?;
-
-        let required: Vec<(String, Option<String>)> = version
-            .dependencies
-            .iter()
-            .filter(|dependency| dependency.dependency_type == "required")
-            .filter_map(|dependency| {
-                dependency
-                    .project_id
-                    .clone()
-                    .map(|project| (project, dependency.version_id.clone()))
-            })
-            .collect();
-        installed.push(InstalledMod {
-            project_id: project_id.clone(),
-            filename,
-            version_id: version.id,
-            version_number: version.version_number,
-            dependencies: required
-                .iter()
-                .map(|(dependency, _)| dependency.clone())
-                .collect(),
-        });
-        for (dependency, pinned) in required {
+        .await?
+        else {
+            skipped.push(project_id);
+            continue;
+        };
+        installed.push(mod_info);
+        for (dependency, pinned) in dependencies {
             queue.push_back((dependency, true, pinned));
         }
     }

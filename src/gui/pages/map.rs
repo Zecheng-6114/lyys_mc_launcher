@@ -29,6 +29,33 @@ impl App {
             self.map_scan();
         }
 
+        self.map_world_controls(ui);
+
+        if self.map_worlds.is_empty() {
+            ui.label(t("map.empty"));
+        }
+
+        let ctx = ui.ctx().clone();
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(VIEW_PX, VIEW_PX), egui::Sense::drag());
+        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_black_alpha(40));
+
+        self.map_handle_interaction(ui, &response, &ctx);
+        self.map_paint_view(ui, rect);
+
+        ui.label(egui::RichText::new(tf(
+            "map.hint",
+            &[("size", self.map_size.to_string().as_str())],
+        ))
+        .weak()
+        .small());
+        if let Some(error) = &self.map_error {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
+    }
+
+    /// 存档选择行：世界下拉、打开按钮与渲染中的转圈。
+    fn map_world_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(t("map.world"));
             // 先克隆选项列表：否则对 self.map_worlds 的不可变借用会与
@@ -58,16 +85,15 @@ impl App {
                 ui.add(egui::widgets::Spinner::new().size(14.0));
             }
         });
+    }
 
-        if self.map_worlds.is_empty() {
-            ui.label(t("map.empty"));
-        }
-
-        let ctx = ui.ctx().clone();
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(VIEW_PX, VIEW_PX), egui::Sense::drag());
-        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_black_alpha(40));
-
+    /// 视口交互：拖动只平移现有纹理，松手提交中心；滚轮缩放后重渲。
+    fn map_handle_interaction(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        ctx: &egui::Context,
+    ) {
         // 拖拽期间只平移现有纹理；松手提交中心后保持平移不变，
         // 直到对应的新纹理到达才扣减，画面不会回弹到旧位置。
         if response.dragged() {
@@ -82,7 +108,7 @@ impl App {
                 self.map_center.1 =
                     self.map_center.1.saturating_add((delta.y * blocks_per_px) as i32);
                 self.map_offset_base = self.map_drag_offset;
-                self.map_render(&ctx);
+                self.map_render(ctx);
             }
         }
         if response.hovered() {
@@ -95,19 +121,24 @@ impl App {
                     // 比例变了，旧纹理不再对应任何平移量，回到中心重渲。
                     self.map_drag_offset = egui::Vec2::ZERO;
                     self.map_offset_base = egui::Vec2::ZERO;
-                    self.map_request_render(&ctx);
+                    self.map_request_render(ctx);
                 }
             }
         }
+    }
 
+    /// 按当前比例与拖动位移绘制纹理，没有纹理时给出状态提示。
+    fn map_paint_view(&self, ui: &egui::Ui, rect: egui::Rect) {
         if let Some(texture) = &self.map_texture {
             // 纹理覆盖 map_tex_blocks 个方块（含过采样），显示窗口只有
             // map_size 个方块；把纹理按当前比例摊到屏幕上再与视口求交，
             // 只画落在视口内的部分并换算 UV，绘制天然不越出矩形。
             let blocks_per_px = self.map_size as f32 / VIEW_PX;
             let tex_px = self.map_tex_blocks as f32 / blocks_per_px.max(f32::EPSILON);
-            let drawn =
-                egui::Rect::from_center_size(rect.center() + self.map_drag_offset, egui::vec2(tex_px, tex_px));
+            let drawn = egui::Rect::from_center_size(
+                rect.center() + self.map_drag_offset,
+                egui::vec2(tex_px, tex_px),
+            );
             let visible = drawn.intersect(rect);
             if visible.is_positive() {
                 let uv = egui::Rect::from_min_max(
@@ -137,16 +168,6 @@ impl App {
                 ui.visuals().weak_text_color(),
             );
         }
-
-        ui.label(egui::RichText::new(tf(
-            "map.hint",
-            &[("size", self.map_size.to_string().as_str())],
-        ))
-        .weak()
-        .small());
-        if let Some(error) = &self.map_error {
-            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
-        }
     }
 
     /// 当前选中实例对应的游戏目录：独立实例使用自己的目录，旧实例按隔离开关计算。
@@ -171,41 +192,37 @@ impl App {
         match worldmap::list_worlds(&game_dir) {
             Ok(worlds) => {
                 self.map_worlds = worlds;
-                // 尽量保留之前选中的存档名，找不到则回退到第一个。
-                let keep = self
-                    .map_world_index
-                    .and_then(|index| self.map_worlds.get(index).cloned());
-                self.map_world_index = match keep {
-                    Some(name) => self
-                        .map_worlds
-                        .iter()
-                        .position(|world| world == &name)
-                        .or_else(|| if self.map_worlds.is_empty() { None } else { Some(0) }),
-                    None => {
-                        if self.map_worlds.is_empty() {
-                            None
-                        } else {
-                            Some(0)
-                        }
-                    }
-                };
-                self.map_world = None;
-                self.map_texture = None;
-                self.map_drag_offset = egui::Vec2::ZERO;
-                self.map_offset_base = egui::Vec2::ZERO;
+                self.map_retain_world_index();
+                self.map_reset_view();
                 self.map_error = None;
             }
             Err(error) => {
                 logging::error("worldmap", &error.to_string());
                 self.map_worlds.clear();
                 self.map_world_index = None;
-                self.map_world = None;
-                self.map_texture = None;
-                self.map_drag_offset = egui::Vec2::ZERO;
-                self.map_offset_base = egui::Vec2::ZERO;
+                self.map_reset_view();
                 self.map_error = Some(error.to_string());
             }
         }
+    }
+
+    /// 尽量保留之前选中的存档名，找不到则回退到第一个。
+    fn map_retain_world_index(&mut self) {
+        let keep = self
+            .map_world_index
+            .and_then(|index| self.map_worlds.get(index).cloned());
+        let index = keep
+            .and_then(|name| self.map_worlds.iter().position(|world| world == &name))
+            .or_else(|| (!self.map_worlds.is_empty()).then_some(0));
+        self.map_world_index = index;
+    }
+
+    /// 存档列表变化后，旧世界句柄、纹理与拖动位移都不再与视口对应。
+    fn map_reset_view(&mut self) {
+        self.map_world = None;
+        self.map_texture = None;
+        self.map_drag_offset = egui::Vec2::ZERO;
+        self.map_offset_base = egui::Vec2::ZERO;
     }
 
     /// 打开选中的存档，把视口移到出生点并渲染第一帧。
