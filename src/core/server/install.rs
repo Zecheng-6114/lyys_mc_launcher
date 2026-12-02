@@ -38,6 +38,17 @@ pub fn install(
     reporter: &mut dyn FnMut(String),
 ) -> Result<ServerDef, ServerError> {
     let mut def = def.clone();
+    logging::info(&format!(
+        "server install started: name='{}', version={}, loader={}, loader_version='{}', port={}, java={}, memory={}, dir={}",
+        def.name,
+        def.minecraft_version,
+        def.loader.label(),
+        def.loader_version,
+        def.port,
+        def.java_executable().display(),
+        def.memory_mb,
+        def.dir.display()
+    ));
     std::fs::create_dir_all(&def.dir)?;
     match def.loader {
         ServerLoader::Vanilla => install_vanilla(&def, mirror, reporter)?,
@@ -48,6 +59,14 @@ pub fn install(
     }
     reporter(tf("server.stage.scripts", &[]));
     write_server_files(&def, accept_eula)?;
+    logging::info(&format!(
+        "server install finished: name='{}', version={}, loader={}, loader_version={}, dir={}",
+        def.name,
+        def.minecraft_version,
+        def.loader.label(),
+        def.loader_version,
+        def.dir.display()
+    ));
     Ok(def)
 }
 
@@ -293,7 +312,18 @@ fn write_server_files(def: &ServerDef, accept_eula: bool) -> Result<(), ServerEr
 /// Forge/NeoForge 的启动脚本会读取 user_jvm_args.txt，内存写在这里。
 fn write_jvm_args(def: &ServerDef) -> Result<(), ServerError> {
     let path = def.dir.join("user_jvm_args.txt");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        // 文件不存在是首次安装的正常情况；其他读取失败也按空内容处理并留痕。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            logging::error(
+                "server",
+                &format!("failed to read {}: {error}", path.display()),
+            );
+            String::new()
+        }
+    };
     if existing.contains("-Xmx") {
         return Ok(());
     }

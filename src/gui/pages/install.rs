@@ -4,6 +4,7 @@ use eframe::egui;
 
 use crate::core::i18n::{t, tf};
 use crate::core::install;
+use crate::core::logging;
 use crate::core::tasks::{InstallRequest, InstallTask, InstallTaskStatus};
 use crate::gui::app::{App, InstallSection, LoaderChoice, Message};
 
@@ -11,21 +12,36 @@ impl App {
     /// 安装页入口：在「安装实例」「安装内容」与「服务端」三个区之间切换。
     pub(crate) fn install_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut self.install_section,
-                InstallSection::Instance,
-                t("nav.install"),
-            );
-            ui.selectable_value(
-                &mut self.install_section,
-                InstallSection::Content,
-                t("install.section.content"),
-            );
-            ui.selectable_value(
-                &mut self.install_section,
-                InstallSection::Server,
-                t("install.section.server"),
-            );
+            if ui
+                .selectable_value(
+                    &mut self.install_section,
+                    InstallSection::Instance,
+                    t("nav.install"),
+                )
+                .changed()
+            {
+                logging::info("install: switched section to instance");
+            }
+            if ui
+                .selectable_value(
+                    &mut self.install_section,
+                    InstallSection::Content,
+                    t("install.section.content"),
+                )
+                .changed()
+            {
+                logging::info("install: switched section to content");
+            }
+            if ui
+                .selectable_value(
+                    &mut self.install_section,
+                    InstallSection::Server,
+                    t("install.section.server"),
+                )
+                .changed()
+            {
+                logging::info("install: switched section to server");
+            }
         });
         ui.separator();
         match self.install_section {
@@ -69,6 +85,14 @@ impl App {
 
     /// 版本选择区：版本与名称输入、发布版过滤、加载状态与版本列表。
     fn install_version_section(&mut self, ui: &mut egui::Ui) {
+        self.install_version_row(ui);
+        self.install_name_row(ui);
+        self.install_version_options_row(ui);
+        self.install_version_list(ui);
+    }
+
+    /// 版本输入与版本列表刷新按钮。
+    fn install_version_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(t("install.version"));
             ui.add(
@@ -82,9 +106,14 @@ impl App {
                 )
                 .clicked()
             {
+                logging::info("install: refreshing minecraft version list");
                 self.reload_versions(ui.ctx());
             }
         });
+    }
+
+    /// 新实例名称输入。
+    fn install_name_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(t("install.name"));
             ui.add(
@@ -93,8 +122,20 @@ impl App {
                     .hint_text(t("install.name_hint")),
             );
         });
+    }
+
+    /// 发布版过滤开关与版本列表的加载状态/错误提示。
+    fn install_version_options_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.show_all_versions, t("install.show_all"));
+            if ui
+                .checkbox(&mut self.show_all_versions, t("install.show_all"))
+                .changed()
+            {
+                logging::info(&format!(
+                    "install: show all versions toggled to {}",
+                    self.show_all_versions
+                ));
+            }
             if self.versions_loading {
                 ui.add(egui::widgets::Spinner::new().size(14.0));
                 ui.label(t("install.versions_loading"));
@@ -102,72 +143,104 @@ impl App {
                 ui.label(tf("error.versions_load", &[("error", error.as_str())]));
             }
         });
-        if !self.versions.is_empty() {
-            egui::ScrollArea::vertical()
-                .id_salt("install_mc_versions")
-                .max_height(140.0)
-                .show(ui, |ui| {
-                    for version in &self.versions {
-                        if !self.show_all_versions && version.kind != "release" {
-                            continue;
-                        }
-                        let selected = self.install_version == version.id;
-                        if ui
-                            .selectable_label(
-                                selected,
-                                format!(
-                                    "{}  ({})",
-                                    version.id,
-                                    version_kind_label(&version.kind)
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.install_version = version.id.clone();
-                        }
-                    }
-                });
+    }
+
+    /// 可选游戏版本列表；未打开显示全部时只列出发布版。
+    fn install_version_list(&mut self, ui: &mut egui::Ui) {
+        if self.versions.is_empty() {
+            return;
         }
+        egui::ScrollArea::vertical()
+            .id_salt("install_mc_versions")
+            .max_height(140.0)
+            .show(ui, |ui| {
+                for version in &self.versions {
+                    if !self.show_all_versions && version.kind != "release" {
+                        continue;
+                    }
+                    let selected = self.install_version == version.id;
+                    if ui
+                        .selectable_label(
+                            selected,
+                            format!(
+                                "{}  ({})",
+                                version.id,
+                                version_kind_label(&version.kind)
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.install_version = version.id.clone();
+                        logging::info(&format!(
+                            "install: selected minecraft version {} ({})",
+                            version.id, version.kind
+                        ));
+                    }
+                }
+            });
     }
 
     /// 加载器选择区：加载器下拉、加载器版本输入与刷新。
     fn install_loader_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(t("install.loader"));
-            egui::ComboBox::from_id_salt("install_loader")
-                .selected_text(self.install_loader.label())
-                .show_ui(ui, |ui| {
-                    for choice in LoaderChoice::ALL {
-                        ui.selectable_value(&mut self.install_loader, choice, choice.label());
-                    }
-                });
+            self.install_loader_combo(ui);
             if self.install_loader != LoaderChoice::Vanilla {
-                ui.label(t("install.loader_version"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.install_loader_version)
-                        .id_salt("install_loader_version")
-                        .hint_text(t("common.latest")),
-                );
-                if ui
-                    .add_enabled(
-                        !self.loader_versions_loading,
-                        egui::Button::new(t("common.refresh")),
-                    )
-                    .clicked()
-                {
-                    self.loader_versions_key = Some((
-                        self.install_loader,
-                        self.install_version.trim().to_owned(),
-                    ));
-                    self.reload_loader_versions(ui.ctx());
-                }
-                if self.loader_versions_loading {
-                    ui.add(egui::widgets::Spinner::new().size(14.0));
-                }
+                self.install_loader_version_fields(ui);
             }
         });
         if self.install_loader != LoaderChoice::Vanilla {
             self.install_loader_versions_list(ui);
+        }
+    }
+
+    /// 加载器下拉框。
+    fn install_loader_combo(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("install_loader")
+            .selected_text(self.install_loader.label())
+            .show_ui(ui, |ui| {
+                for choice in LoaderChoice::ALL {
+                    if ui
+                        .selectable_value(&mut self.install_loader, choice, choice.label())
+                        .changed()
+                    {
+                        logging::info(&format!(
+                            "install: selected loader {}",
+                            choice.label()
+                        ));
+                    }
+                }
+            });
+    }
+
+    /// 加载器版本输入、刷新按钮与加载指示，仅原版以外的加载器需要。
+    fn install_loader_version_fields(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("install.loader_version"));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.install_loader_version)
+                .id_salt("install_loader_version")
+                .hint_text(t("common.latest")),
+        );
+        if ui
+            .add_enabled(
+                !self.loader_versions_loading,
+                egui::Button::new(t("common.refresh")),
+            )
+            .clicked()
+        {
+            logging::info(&format!(
+                "install: refreshing loader versions for {} {}",
+                self.install_loader.label(),
+                self.install_version.trim()
+            ));
+            self.loader_versions_key = Some((
+                self.install_loader,
+                self.install_version.trim().to_owned(),
+            ));
+            self.reload_loader_versions(ui.ctx());
+        }
+        if self.loader_versions_loading {
+            ui.add(egui::widgets::Spinner::new().size(14.0));
         }
     }
 
@@ -194,6 +267,9 @@ impl App {
                             .clicked()
                         {
                             self.install_loader_version = version.clone();
+                            logging::info(&format!(
+                                "install: selected loader version {version}"
+                            ));
                         }
                     }
                 });
@@ -219,7 +295,19 @@ impl App {
             let result = install::available_versions(&mirror)
                 .await
                 .map_err(|error| error.to_string());
-            let _ = tx.send(Message::Versions(result));
+            match &result {
+                Ok(versions) => logging::info(&format!(
+                    "install: loaded {} minecraft version(s)",
+                    versions.len()
+                )),
+                Err(error) => logging::error(
+                    "install",
+                    &format!("failed to load minecraft versions: {error}"),
+                ),
+            }
+            if tx.send(Message::Versions(result)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -240,7 +328,25 @@ impl App {
         self.handle.spawn_blocking(move || {
             let result = install::loader_versions(kind, &minecraft_version, &mirror)
                 .map_err(|error| error.to_string());
-            let _ = tx.send(Message::LoaderVersions { key, result });
+            match &result {
+                Ok(versions) => logging::info(&format!(
+                    "install: loaded {} loader version(s) for {} {}",
+                    versions.len(),
+                    key.0.label(),
+                    minecraft_version
+                )),
+                Err(error) => logging::error(
+                    "install",
+                    &format!(
+                        "failed to load loader versions for {} {}: {error}",
+                        key.0.label(),
+                        minecraft_version
+                    ),
+                ),
+            }
+            if tx.send(Message::LoaderVersions { key, result }).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -263,6 +369,7 @@ impl App {
     pub(crate) fn start_install(&mut self) {
         let version = self.install_version.trim().to_owned();
         if version.is_empty() {
+            logging::error("install", "install rejected: minecraft version is empty");
             self.log.push(t("install.need_version").to_owned());
             return;
         }
@@ -284,8 +391,18 @@ impl App {
             layout: self.config.active_layout(),
         };
         if self.tasks.submit(request) {
+            logging::info(&format!(
+                "install: submitted version={} loader={} loader_version={} dir={} layout={:?} name={}",
+                self.install_version.trim(),
+                self.install_loader.label(),
+                self.install_loader_version.trim(),
+                self.minecraft_dir().display(),
+                self.config.active_layout(),
+                self.install_name.trim()
+            ));
             self.tasks.dispatch();
         } else {
+            logging::error("install", "install rejected: duplicate task");
             self.log.push(t("install.task.duplicate").to_owned());
         }
     }
@@ -304,6 +421,7 @@ impl App {
             ui.add_space(2.0);
         }
         if let Some(id) = removed {
+            logging::info(&format!("install: removed task {id}"));
             self.tasks.remove(id);
         }
     }
@@ -319,33 +437,9 @@ fn install_task_row(ui: &mut egui::Ui, task: &InstallTask) -> Option<u64> {
             if task.status == InstallTaskStatus::Running {
                 ui.add(egui::widgets::Spinner::new().size(14.0));
             }
-            let base = if task.request.loader.is_none() {
-                task.request.version.clone()
-            } else {
-                format!("{} {}", task.request.version, task.request.loader_label)
-            };
-            let name = task.request.name.trim();
-            let title = if name.is_empty() {
-                base
-            } else {
-                format!("{name}  ({base})")
-            };
-            ui.label(egui::RichText::new(title).strong());
+            ui.label(egui::RichText::new(install_task_title(task)).strong());
             ui.label(egui::RichText::new(install_task_status_label(task.status)).weak());
-            if let Some(progress) = &task.progress {
-                let downloaded = progress.downloaded.to_string();
-                let skipped = progress.skipped.to_string();
-                ui.monospace(tf(
-                    "install.files_summary",
-                    &[
-                        ("downloaded", downloaded.as_str()),
-                        ("skipped", skipped.as_str()),
-                    ],
-                ));
-                if let Some(current) = &progress.current {
-                    ui.monospace(tf("install.current", &[("name", current.as_str())]));
-                }
-            }
+            install_task_progress(ui, task);
             if matches!(
                 task.status,
                 InstallTaskStatus::Done | InstallTaskStatus::Failed
@@ -359,6 +453,40 @@ fn install_task_row(ui: &mut egui::Ui, task: &InstallTask) -> Option<u64> {
         }
     });
     removed
+}
+
+/// 任务标题：填了名称时附在版本与加载器之后。
+fn install_task_title(task: &InstallTask) -> String {
+    let base = if task.request.loader.is_none() {
+        task.request.version.clone()
+    } else {
+        format!("{} {}", task.request.version, task.request.loader_label)
+    };
+    let name = task.request.name.trim();
+    if name.is_empty() {
+        base
+    } else {
+        format!("{name}  ({base})")
+    }
+}
+
+/// 任务进度摘要：文件统计与当前下载项。
+fn install_task_progress(ui: &mut egui::Ui, task: &InstallTask) {
+    let Some(progress) = &task.progress else {
+        return;
+    };
+    let downloaded = progress.downloaded.to_string();
+    let skipped = progress.skipped.to_string();
+    ui.monospace(tf(
+        "install.files_summary",
+        &[
+            ("downloaded", downloaded.as_str()),
+            ("skipped", skipped.as_str()),
+        ],
+    ));
+    if let Some(current) = &progress.current {
+        ui.monospace(tf("install.current", &[("name", current.as_str())]));
+    }
 }
 
 /// 版本类型显示名，避免中文界面里直接出现 release / snapshot。

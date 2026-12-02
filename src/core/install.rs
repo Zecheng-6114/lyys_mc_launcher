@@ -307,8 +307,12 @@ fn read_cache<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
 fn write_cache<T: Serialize + ?Sized>(name: &str, value: &T) {
     // 缓存写失败不影响本次操作（下次会重新拉取），但必须留痕，
     // 否则缓存长期失效时无法排查原因。
-    let Ok(dir) = super::config::cache_dir() else {
-        return;
+    let dir = match super::config::cache_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            logging::error("install", &format!("cache directory unavailable: {error}"));
+            return;
+        }
     };
     if let Err(error) = std::fs::create_dir_all(&dir) {
         logging::error(
@@ -497,7 +501,9 @@ pub fn install(
                 &[("downloaded", downloaded.as_str()), ("skipped", skipped.as_str())],
             )
         );
-        let _ = std::io::stdout().flush();
+        if std::io::stdout().flush().is_err() {
+            // 终端输出不可用（例如管道已关闭）不影响安装本身，忽略即可。
+        }
     });
     if shown {
         println!();
@@ -551,8 +557,12 @@ fn archive_installer_log(installer_path: &Path) {
     if !source.is_file() {
         return;
     }
-    let Ok(dir) = super::config::log_dir() else {
-        return;
+    let dir = match super::config::log_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            logging::error("install", &format!("log directory unavailable: {error}"));
+            return;
+        }
     };
     if let Err(error) = std::fs::create_dir_all(&dir) {
         logging::error(
@@ -722,6 +732,10 @@ fn install_with_installer(
         reporter,
     } = request;
     // 准备：缓存目录、启动器档案文件与基础版本。
+    logging::info(&format!(
+        "loader install started: minecraft={minecraft_version}, java={}",
+        java_executable.display()
+    ));
     ensure_java_available(java_executable)?;
     let cache = instance_cache_dir()?;
     std::fs::create_dir_all(&cache)?;
@@ -760,6 +774,7 @@ fn install_with_installer(
         install_version_files(&mut ctx, &merged, &mut reporter_bridge)?;
     }
     publish(&cache, minecraft_dir, &ctx.version_dirs, &ctx.files)?;
+    logging::info(&format!("loader install finished: version_id={version_id}"));
     Ok(InstallResult { version_id })
 }
 
@@ -969,6 +984,9 @@ where
     // 全部先装进缓存目录，成功后再复制到目标目录，缓存可跨实例复用。
     let cache = instance_cache_dir()?;
     std::fs::create_dir_all(&cache)?;
+    logging::info(&format!(
+        "minecraft install started: version={version_id}, mirror='{mirror}'"
+    ));
     let mut ctx = InstallContext::new(&cache, mirror);
     let result = match loader {
         Some(loader @ (LoaderSpec::Fabric { .. } | LoaderSpec::Quilt { .. })) => {
@@ -984,6 +1002,10 @@ where
         }
     }?;
     publish(&cache, minecraft_dir, &ctx.version_dirs, &ctx.files)?;
+    logging::info(&format!(
+        "minecraft install finished: version={}",
+        result.version_id
+    ));
     Ok(result)
 }
 

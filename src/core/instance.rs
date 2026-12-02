@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::logging;
+
 pub const INSTANCE_FILE: &str = "instance.json";
 pub const FORMAT_VERSION: u32 = 1;
 pub const DEFAULT_GAME_DIR: &str = ".minecraft";
@@ -196,11 +198,19 @@ pub fn create(
     make_game_dir: bool,
 ) -> Result<Instance, InstanceError> {
     if !valid_id(&record.id) {
+        logging::error(
+            "instance",
+            &format!("cannot create instance with invalid id: {}", record.id),
+        );
         return Err(InstanceError::InvalidId(record.id.clone()));
     }
     record.format = FORMAT_VERSION;
     let dir = instance_dir(minecraft_dir, &record.id);
     if dir.join(INSTANCE_FILE).exists() {
+        logging::error(
+            "instance",
+            &format!("cannot create instance {}: already exists", record.id),
+        );
         return Err(InstanceError::Duplicate(record.id.clone()));
     }
     // 整合包会先把游戏文件写进实例目录，这里允许目录已经存在，只补 instance.json。
@@ -211,12 +221,21 @@ pub fn create(
         fs::create_dir_all(&game_dir)?;
     }
     if let Err(error) = write_record(&dir, &record) {
-        if created_dir {
-            let _ = fs::remove_dir_all(&dir);
+        if created_dir && fs::remove_dir_all(&dir).is_err() {
+            // 实例目录是本次新建的，写记录失败后尽力回滚；回滚失败不影响原始错误。
         }
         return Err(error);
     }
-    load(minecraft_dir, &record.id)
+    let instance = load(minecraft_dir, &record.id)?;
+    logging::info(&format!(
+        "instance created: id={} name={} version={} layout={:?} game_dir={}",
+        instance.record.id,
+        instance.display_name(),
+        instance.record.version_id,
+        instance.record.layout,
+        instance.game_dir.display()
+    ));
+    Ok(instance)
 }
 
 pub fn save(minecraft_dir: &Path, record: &InstanceRecord) -> Result<Instance, InstanceError> {
@@ -225,12 +244,29 @@ pub fn save(minecraft_dir: &Path, record: &InstanceRecord) -> Result<Instance, I
     }
     let dir = instance_dir(minecraft_dir, &record.id);
     if !dir.is_dir() {
+        logging::error(
+            "instance",
+            &format!(
+                "cannot save instance {}: directory {} not found",
+                record.id,
+                dir.display()
+            ),
+        );
         return Err(InstanceError::NotFound(record.id.clone()));
     }
     let mut record = record.clone();
     record.format = FORMAT_VERSION;
     write_record(&dir, &record)?;
-    load(minecraft_dir, &record.id)
+    let instance = load(minecraft_dir, &record.id)?;
+    logging::info(&format!(
+        "instance saved: id={} name={} version={} layout={:?} game_dir={}",
+        instance.record.id,
+        instance.display_name(),
+        instance.record.version_id,
+        instance.record.layout,
+        instance.game_dir.display()
+    ));
+    Ok(instance)
 }
 
 pub fn remove(minecraft_dir: &Path, id: &str) -> Result<(), InstanceError> {
@@ -239,9 +275,17 @@ pub fn remove(minecraft_dir: &Path, id: &str) -> Result<(), InstanceError> {
     }
     let dir = instance_dir(minecraft_dir, id);
     if !dir.is_dir() {
+        logging::error(
+            "instance",
+            &format!("cannot remove instance {id}: directory {} not found", dir.display()),
+        );
         return Err(InstanceError::NotFound(id.to_owned()));
     }
-    fs::remove_dir_all(dir)?;
+    fs::remove_dir_all(&dir)?;
+    logging::info(&format!(
+        "instance removed: id={id} dir={}",
+        dir.display()
+    ));
     Ok(())
 }
 
@@ -337,8 +381,8 @@ fn write_record(dir: &Path, record: &InstanceRecord) -> Result<(), InstanceError
         fs::rename(&temp, dir.join(INSTANCE_FILE))?;
         Ok(())
     })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+    if written.is_err() && fs::remove_file(&temp).is_err() {
+        // 写实例记录失败后尽力清理临时文件，清理失败不影响错误返回。
     }
     written
 }

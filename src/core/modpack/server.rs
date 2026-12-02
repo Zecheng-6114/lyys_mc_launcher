@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use mc_launcher_core::loader::common::LoaderSpec;
 
+use crate::core::logging;
+
 use super::{ModpackError, PackFile, PackManifest, Provider, encode_path, loader_spec, safe_relative};
 
 pub fn parse(manifest: &Value) -> Result<PackManifest, ModpackError> {
@@ -67,14 +69,20 @@ fn resolve_game_version(
                 .map(str::to_owned)
                 .filter(|version| !version.trim().is_empty())
         })
-        .ok_or_else(|| ModpackError::Parse("server pack has no Minecraft version".to_owned()))
+        .ok_or_else(|| {
+            logging::error("modpack", "server pack manifest has no Minecraft version");
+            ModpackError::Parse("server pack has no Minecraft version".to_owned())
+        })
 }
 
 fn parse_file_api(manifest: &Value) -> Result<String, ModpackError> {
     manifest["fileApi"]
         .as_str()
         .map(|url| url.trim_end_matches('/').to_owned())
-        .ok_or_else(|| ModpackError::Parse("server pack has no fileApi URL".to_owned()))
+        .ok_or_else(|| {
+            logging::error("modpack", "server pack manifest has no fileApi URL");
+            ModpackError::Parse("server pack has no fileApi URL".to_owned())
+        })
 }
 
 fn parse_files(manifest: &Value, file_api: &str) -> Result<Vec<PackFile>, ModpackError> {

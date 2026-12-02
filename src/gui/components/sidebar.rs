@@ -43,9 +43,12 @@ impl App {
         let name = account.profile.name.clone();
         let is_active = self.active.as_deref() == Some(uuid.as_str());
         ui.horizontal(|ui| {
-            if ui.selectable_label(is_active, name).clicked() {
+            if ui.selectable_label(is_active, name.as_str()).clicked() {
                 match self.auth.set_active(&uuid) {
-                    Ok(()) => self.active = Some(uuid.clone()),
+                    Ok(()) => {
+                        logging::info(&format!("account activated: {name}"));
+                        self.active = Some(uuid.clone());
+                    }
                     Err(error) => {
                         logging::error("auth", &error.to_string());
                         let detail = error.message();
@@ -59,7 +62,10 @@ impl App {
             ui.label(account_state_label(account.state));
             if ui.small_button(t("common.remove")).clicked() {
                 match self.auth.remove(&uuid) {
-                    Ok(()) => self.reload_accounts(),
+                    Ok(()) => {
+                        logging::info(&format!("account removed: {name}"));
+                        self.reload_accounts();
+                    }
                     Err(error) => {
                         logging::error("auth", &error.to_string());
                         let detail = error.message();
@@ -92,13 +98,16 @@ impl App {
             };
             if response.clicked() {
                 let name = self.offline_name.trim().to_owned();
+                logging::info(&format!("offline account add requested: {name}"));
                 self.offline_adding = true;
                 let auth = Arc::clone(&self.auth);
                 let tx = self.tx.clone();
                 let ctx = ui.ctx().clone();
                 self.handle.spawn(async move {
                     let result = auth.add_offline(&name).await.map(|_| ());
-                    let _ = tx.send(Message::OfflineAdded { name, result });
+                    if tx.send(Message::OfflineAdded { name, result }).is_err() {
+                        // 界面已退出，接收通道关闭属于预期情况。
+                    }
                     ctx.request_repaint();
                 });
             }
@@ -109,6 +118,7 @@ impl App {
                 )
                 .clicked()
             {
+                logging::info("microsoft login requested");
                 self.start_login(&ctx);
             }
             if self.offline_adding {
@@ -119,9 +129,24 @@ impl App {
 
     pub(crate) fn page_tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.page, Page::Launch, t("nav.launch"));
-            ui.selectable_value(&mut self.page, Page::Install, t("nav.content"));
-            ui.selectable_value(&mut self.page, Page::Settings, t("nav.settings"));
+            if ui
+                .selectable_value(&mut self.page, Page::Launch, t("nav.launch"))
+                .changed()
+            {
+                logging::info("navigation: switched to launch page");
+            }
+            if ui
+                .selectable_value(&mut self.page, Page::Install, t("nav.content"))
+                .changed()
+            {
+                logging::info("navigation: switched to install page");
+            }
+            if ui
+                .selectable_value(&mut self.page, Page::Settings, t("nav.settings"))
+                .changed()
+            {
+                logging::info("navigation: switched to settings page");
+            }
         });
     }
 }

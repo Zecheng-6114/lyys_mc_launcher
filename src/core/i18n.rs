@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use super::logging;
+
 /// Languages the launcher ships with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
@@ -112,7 +114,14 @@ pub fn current() -> Language {
 }
 
 fn parse(source: &str) -> HashMap<String, String> {
-    serde_json::from_str(source).unwrap_or_default()
+    match serde_json::from_str(source) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            // 语言包在编译期嵌入，解析失败说明构建产物有问题，留痕后回退为空目录。
+            logging::error("config", &format!("failed to parse embedded locale: {error}"));
+            HashMap::new()
+        }
+    }
 }
 
 /// Parsed locale file; initialized once and kept for the whole process.

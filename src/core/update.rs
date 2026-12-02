@@ -10,6 +10,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::core::logging;
+
 /// 发布产物所在的 GitHub 仓库，与 release 工作流保持一致。
 const RELEASES_URL: &str = "https://api.github.com/repos/Zecheng-6114/lyys_mc_launcher/releases?per_page=30";
 const USER_AGENT: &str = concat!("lyys_mc_launcher/", env!("CARGO_PKG_VERSION"));
@@ -80,17 +82,25 @@ const BINARY_NAME: &str = "lyys_mc_launcher.exe";
 /// 与 release 工作流的 `prerelease` 标记约定对应。
 pub async fn check() -> Result<Option<Release>, UpdateError> {
     let Some((platform, extension)) = platform_target() else {
+        logging::info("update check skipped: unsupported platform");
         return Ok(None);
     };
     let client = api_client()?;
     let body = client
         .get(RELEASES_URL)
         .send()
-        .await?
+        .await
+        .map_err(|error| {
+            logging::error("update", &format!("update check request failed: {error}"));
+            error
+        })?
         .error_for_status()?
         .text()
         .await?;
-    let releases: Vec<ApiRelease> = serde_json::from_str(&body).map_err(|_| UpdateError::Api)?;
+    let releases: Vec<ApiRelease> = serde_json::from_str(&body).map_err(|error| {
+        logging::error("update", &format!("failed to parse release list: {error}"));
+        UpdateError::Api
+    })?;
     let current = env!("CARGO_PKG_VERSION");
     let allow_prerelease = current.contains('-');
     for release in releases {
@@ -107,6 +117,7 @@ pub async fn check() -> Result<Option<Release>, UpdateError> {
         let found_archive = release.assets.iter().find(|item| item.name == archive);
         let found_digest = release.assets.iter().find(|item| item.name == digest);
         if let (Some(archive), Some(digest)) = (found_archive, found_digest) {
+            logging::info(&format!("update available: {current} -> {version}"));
             return Ok(Some(Release {
                 version: version.to_owned(),
                 archive_url: archive.browser_download_url.clone(),
@@ -114,11 +125,13 @@ pub async fn check() -> Result<Option<Release>, UpdateError> {
             }));
         }
     }
+    logging::info(&format!("no update available: current={current}"));
     Ok(None)
 }
 
 /// 下载新版本压缩包并原地替换当前可执行文件。
 pub async fn install(release: &Release) -> Result<(), UpdateError> {
+    logging::info(&format!("update install started: version={}", release.version));
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(600))
@@ -126,17 +139,37 @@ pub async fn install(release: &Release) -> Result<(), UpdateError> {
     let expected = client
         .get(release.digest_url.as_str())
         .send()
-        .await?
+        .await
+        .map_err(|error| {
+            logging::error(
+                "update",
+                &format!("failed to download checksum for {}: {error}", release.version),
+            );
+            error
+        })?
         .error_for_status()?
         .text()
         .await?;
+    logging::info(&format!("update {}: checksum downloaded", release.version));
     let bytes = client
         .get(release.archive_url.as_str())
         .send()
-        .await?
+        .await
+        .map_err(|error| {
+            logging::error(
+                "update",
+                &format!("failed to download archive for {}: {error}", release.version),
+            );
+            error
+        })?
         .error_for_status()?
         .bytes()
         .await?;
+    logging::info(&format!(
+        "update {}: archive downloaded ({} bytes)",
+        release.version,
+        bytes.len()
+    ));
     let digest = Sha256::digest(&bytes);
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let expected = expected
@@ -145,10 +178,38 @@ pub async fn install(release: &Release) -> Result<(), UpdateError> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if expected != actual {
+        logging::error(
+            "update",
+            &format!("checksum mismatch for update {}", release.version),
+        );
         return Err(UpdateError::Checksum);
     }
-    let binary = extract_binary(&bytes)?;
-    replace_binary(&binary)
+    logging::info(&format!("update {}: checksum verified", release.version));
+    let binary = extract_binary(&bytes).map_err(|error| {
+        logging::error(
+            "update",
+            &format!("failed to unpack update {}: {error}", release.version),
+        );
+        error
+    })?;
+    logging::info(&format!(
+        "update {}: binary extracted ({} bytes)",
+        release.version,
+        binary.len()
+    ));
+    logging::info(&format!(
+        "update {}: replacing launcher binary",
+        release.version
+    ));
+    replace_binary(&binary).map_err(|error| {
+        logging::error(
+            "update",
+            &format!("failed to replace launcher binary for {}: {error}", release.version),
+        );
+        error
+    })?;
+    logging::info(&format!("update {}: launcher binary replaced", release.version));
+    Ok(())
 }
 
 fn api_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -239,17 +300,28 @@ fn replace_binary(bytes: &[u8]) -> Result<(), UpdateError> {
             // Windows 不允许覆盖正在运行的 exe，先把它改名，
             // 残留的 .old 在下次更新时清理
             let old = current.with_extension("exe.old");
-            let _ = std::fs::remove_file(&old);
+            if std::fs::remove_file(&old).is_err() {
+                // 上次更新残留的 .old 可能不存在，删除失败不影响本次替换。
+            }
             std::fs::rename(&current, &old)?;
             if let Err(error) = std::fs::rename(&temp, &current) {
-                let _ = std::fs::rename(&old, &current);
+                // 替换失败时尝试恢复旧二进制；恢复失败只记录，避免覆盖原始错误。
+                if let Err(restore) = std::fs::rename(&old, &current) {
+                    logging::error(
+                        "update",
+                        &format!(
+                            "failed to restore previous binary {}: {restore}",
+                            old.display()
+                        ),
+                    );
+                }
                 return Err(error.into());
             }
         }
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if result.is_err() && std::fs::remove_file(&temp).is_err() {
+        // 失败后尽力清理临时文件，清理失败不影响原始错误。
     }
     result
 }
@@ -300,17 +372,22 @@ fn compare_prerelease(left: &str, right: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(l), Some(r)) => {
-                let order = match (l.parse::<u64>(), r.parse::<u64>()) {
-                    (Ok(l), Ok(r)) => l.cmp(&r),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => l.cmp(r),
-                };
+                let order = compare_prerelease_part(l, r);
                 if order != Ordering::Equal {
                     return order;
                 }
             }
         }
+    }
+}
+
+/// 单个预发布标识的比较：数字段按数值，数字段小于字符串段，同为字符串时按字典序。
+fn compare_prerelease_part(left: &str, right: &str) -> Ordering {
+    match (left.parse::<u64>(), right.parse::<u64>()) {
+        (Ok(l), Ok(r)) => l.cmp(&r),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => left.cmp(right),
     }
 }
 

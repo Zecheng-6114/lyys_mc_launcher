@@ -66,6 +66,7 @@ impl App {
                 .map_world_index
                 .and_then(|index| self.map_worlds.get(index).cloned())
                 .unwrap_or_else(|| t("map.none").to_owned());
+            let previous_index = self.map_world_index;
             egui::ComboBox::from_id_salt("map_world")
                 .selected_text(&selected)
                 .show_ui(ui, |ui| {
@@ -73,6 +74,14 @@ impl App {
                         ui.selectable_value(&mut self.map_world_index, Some(index), &name);
                     }
                 });
+            if self.map_world_index != previous_index {
+                if let Some(name) = self
+                    .map_world_index
+                    .and_then(|index| self.map_worlds.get(index))
+                {
+                    logging::info(&format!("worldmap: selected world {name}"));
+                }
+            }
             let can_open = self.map_world_index.is_some();
             if ui
                 .add_enabled(can_open, egui::Button::new(t("map.open")))
@@ -108,6 +117,10 @@ impl App {
                 self.map_center.1 =
                     self.map_center.1.saturating_add((delta.y * blocks_per_px) as i32);
                 self.map_offset_base = self.map_drag_offset;
+                logging::info(&format!(
+                    "worldmap: view center moved to ({}, {})",
+                    self.map_center.0, self.map_center.1
+                ));
                 self.map_render(ctx);
             }
         }
@@ -189,8 +202,15 @@ impl App {
         self.map_seq += 1;
         self.map_rendering = false;
         self.map_pending = false;
+        let started = std::time::Instant::now();
         match worldmap::list_worlds(&game_dir) {
             Ok(worlds) => {
+                logging::info(&format!(
+                    "worldmap: scanned {} world(s) in {} ({} ms)",
+                    worlds.len(),
+                    game_dir.display(),
+                    started.elapsed().as_millis()
+                ));
                 self.map_worlds = worlds;
                 self.map_retain_world_index();
                 self.map_reset_view();
@@ -236,6 +256,11 @@ impl App {
         let dir = worldmap::world_dir(&self.map_game_dir(), &name);
         match worldmap::World::open(&dir) {
             Ok(world) => {
+                logging::info(&format!(
+                    "worldmap: opened world {} ({})",
+                    name,
+                    dir.display()
+                ));
                 let world = Arc::new(world);
                 self.map_center = world.spawn();
                 self.map_size = 512;
@@ -286,7 +311,9 @@ impl App {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|rendered| rendered.map_err(|error| error.to_string()));
-            let _ = tx.send(Message::MapRendered { seq, result });
+            if tx.send(Message::MapRendered { seq, result }).is_err() {
+                // 渲染完成时界面已退出，接收通道关闭属于预期情况。
+            }
             repaint.request_repaint();
         });
     }

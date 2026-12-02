@@ -155,8 +155,12 @@ impl Client {
         let class_id = data["classId"].as_i64().ok_or_else(|| {
             ModpackError::Parse(format!("CurseForge project {project_id} has no classId"))
         })?;
-        if let Ok(mut classes) = self.classes.lock() {
-            classes.insert(project_id, class_id);
+        match self.classes.lock() {
+            Ok(mut classes) => {
+                classes.insert(project_id, class_id);
+            }
+            // 锁中毒时跳过缓存写入，本次查询结果仍然返回。
+            Err(_) => {}
         }
         Ok(class_id)
     }
@@ -278,11 +282,17 @@ async fn prefetch_classes(client: &Arc<Client>, requests: &[FileRequest]) {
             next += 1;
             let client = Arc::clone(client);
             set.spawn(async move {
-                // 没有 API Key 时查询会失败，这里静默跳过，交给文件解析阶段决定
-                let _ = client.class_id(project_id).await;
+                if client.class_id(project_id).await.is_err() {
+                    // 没有 API Key 时查询会失败，这里静默跳过，交给文件解析阶段决定
+                }
             });
         }
-        let _ = set.join_next().await;
+        match set.join_next().await {
+            Some(Err(_)) => {
+                // 预取任务 panic 只影响该项目的缓存，后续解析会重新查询
+            }
+            _ => {}
+        }
     }
 }
 

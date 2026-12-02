@@ -70,36 +70,48 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<StoredAccount>, AuthError> {
         let mut accounts = Vec::new();
-        let microsoft_dir = self.root.join(MICROSOFT_DIR);
-        if microsoft_dir.exists() {
-            for entry in fs::read_dir(microsoft_dir)? {
-                let path = entry?.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                // 单个文件损坏时跳过，避免一个坏文件让整个账号列表不可用
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(account) = serde_json::from_slice::<MicrosoftAccount>(&bytes) {
-                        accounts.push(StoredAccount::Microsoft(account));
-                    }
-                }
-            }
-        }
-        let offline_dir = self.root.join(OFFLINE_DIR);
-        if offline_dir.exists() {
-            for entry in fs::read_dir(offline_dir)? {
-                let path = entry?.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(profile) = serde_json::from_slice::<Profile>(&bytes) {
-                        accounts.push(StoredAccount::Offline(profile));
-                    }
-                }
-            }
-        }
+        self.collect_microsoft(&mut accounts)?;
+        self.collect_offline(&mut accounts)?;
         Ok(accounts)
+    }
+
+    fn collect_microsoft(&self, accounts: &mut Vec<StoredAccount>) -> Result<(), AuthError> {
+        let microsoft_dir = self.root.join(MICROSOFT_DIR);
+        if !microsoft_dir.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(microsoft_dir)? {
+            let path = entry?.path();
+            if !is_json_file(&path) {
+                continue;
+            }
+            // 单个文件损坏时跳过，避免一个坏文件让整个账号列表不可用
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(account) = serde_json::from_slice::<MicrosoftAccount>(&bytes) {
+                    accounts.push(StoredAccount::Microsoft(account));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_offline(&self, accounts: &mut Vec<StoredAccount>) -> Result<(), AuthError> {
+        let offline_dir = self.root.join(OFFLINE_DIR);
+        if !offline_dir.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(offline_dir)? {
+            let path = entry?.path();
+            if !is_json_file(&path) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(profile) = serde_json::from_slice::<Profile>(&bytes) {
+                    accounts.push(StoredAccount::Offline(profile));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn find(&self, uuid: &str) -> Result<Option<StoredAccount>, AuthError> {
@@ -186,10 +198,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
         fs::rename(&temp, path)?;
         Ok(())
     })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+    if written.is_err() && fs::remove_file(&temp).is_err() {
+        // 写账号失败后尽力清理临时文件，清理失败不影响错误返回。
     }
     written
+}
+
+/// 账号目录里只读取 `*.json` 文件。
+fn is_json_file(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some("json")
 }
 
 fn checked_uuid(uuid: &str) -> Result<&str, AuthError> {

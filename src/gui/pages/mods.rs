@@ -60,6 +60,10 @@ impl App {
                         .selectable_value(&mut self.mod_kind, kind, content_label(kind))
                         .changed()
                     {
+                        logging::info(&format!(
+                            "content: switched type to {}",
+                            kind.facet()
+                        ));
                         self.mod_page = 1;
                         self.mod_results.clear();
                         self.mod_total = 0;
@@ -125,6 +129,7 @@ impl App {
 
     fn mods_loader_combo(&mut self, ui: &mut egui::Ui) {
         ui.label(t("install.loader"));
+        let previous_loader = self.mod_loader;
         egui::ComboBox::from_id_salt("mod_loader")
             .width(110.0)
             .selected_text(self.mod_loader.map(loader_label).unwrap_or(t("common.any")))
@@ -139,6 +144,12 @@ impl App {
                     ui.selectable_value(&mut self.mod_loader, Some(kind), loader_label(kind));
                 }
             });
+        if self.mod_loader != previous_loader {
+            logging::info(&format!(
+                "content: selected loader {}",
+                self.mod_loader.map(loader_label).unwrap_or("any")
+            ));
+        }
     }
 
     fn mods_datapack_world_combo(&mut self, ui: &mut egui::Ui) {
@@ -148,6 +159,7 @@ impl App {
         } else {
             self.mod_datapack_world.clone()
         };
+        let previous_world = self.mod_datapack_world.clone();
         egui::ComboBox::from_id_salt("datapack_world")
             .width(160.0)
             .selected_text(selected)
@@ -159,6 +171,12 @@ impl App {
                     ui.selectable_value(&mut self.mod_datapack_world, world.clone(), world);
                 }
             });
+        if self.mod_datapack_world != previous_world {
+            logging::info(&format!(
+                "content: selected datapack world {}",
+                self.mod_datapack_world
+            ));
+        }
     }
 
     /// 来源实例下拉：选中后同步版本与加载器筛选条件。
@@ -189,6 +207,7 @@ impl App {
             });
         // 先记录选中项再写回 self，避免下拉闭包持有 self 借用期间修改字段
         if let Some((id, version, tag)) = picked {
+            logging::info(&format!("content: selected source instance {id}"));
             self.mod_instance_id = Some(id);
             if let Some(version) = version {
                 self.mod_minecraft_version = version;
@@ -288,6 +307,7 @@ impl App {
                 &[("total", total.as_str()), ("shown", shown.as_str())],
             ));
             if ui.small_button(t("content.reload_icons")).clicked() {
+                logging::info("content: reloading cached icons");
                 ui.ctx().forget_all_images();
             }
         });
@@ -392,11 +412,21 @@ impl App {
         match action {
             ModAction::Uninstall => {
                 if let Some(key) = key {
+                    logging::info(&format!(
+                        "content: uninstall requested for {key} (type={})",
+                        self.mod_kind.facet()
+                    ));
                     self.uninstall_mod(&key, target_dir, self.mod_kind);
                 }
             }
             ModAction::Install => {
                 let (game_version, loader) = self.mod_install_params();
+                logging::info(&format!(
+                    "content: install requested for {project_id} (type={}, game_version={}, loader={})",
+                    self.mod_kind.facet(),
+                    if game_version.is_empty() { "-" } else { game_version.as_str() },
+                    loader.as_deref().unwrap_or("-")
+                ));
                 self.start_mod_install(project_id, game_version, loader, self.mod_kind, ctx);
             }
             ModAction::Reinstall | ModAction::Update => {
@@ -404,6 +434,17 @@ impl App {
                 else {
                     return;
                 };
+                let label = if action == ModAction::Update {
+                    "update"
+                } else {
+                    "reinstall"
+                };
+                logging::info(&format!(
+                    "content: {label} requested for {project_id} (type={}, game_version={}, loader={})",
+                    self.mod_kind.facet(),
+                    if game_version.is_empty() { "-" } else { game_version.as_str() },
+                    loader.as_deref().unwrap_or("-")
+                ));
                 self.start_mod_install(project_id, game_version, loader, self.mod_kind, ctx);
             }
         }
@@ -545,6 +586,12 @@ impl App {
             return;
         };
         self.parse_manifest(&text, dir, &path, kind);
+        logging::info(&format!(
+            "content: loaded {} installed {} from {}",
+            self.installed_mods.len(),
+            kind.facet(),
+            dir.display()
+        ));
     }
 
     /// 解析清单文本：先按新格式读取，失败后对 Mod 清单尝试兼容旧格式。
@@ -588,9 +635,33 @@ impl App {
     /// Ask Modrinth whether any installed project has a newer compatible version.
     pub(crate) fn start_update_check(&mut self, ctx: &egui::Context, dir: &Path, kind: ProjectType) {
         self.mod_updates.clear();
+        let jobs = self.update_check_jobs(kind);
+        if jobs.is_empty() {
+            return;
+        }
+        let dir = dir.to_path_buf();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.handle.spawn(async move {
+            let mut updates = HashMap::new();
+            for (key, current, game_version, loader) in jobs {
+                if let Some(update) =
+                    latest_update_for(&key, &current, &game_version, &loader, kind).await
+                {
+                    updates.insert(key, update);
+                }
+            }
+            if tx.send(Message::ModUpdates { dir, updates }).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// 筛出需要检查更新的已安装项目，只保留版本与加载器信息齐全的记录。
+    fn update_check_jobs(&self, kind: ProjectType) -> Vec<(String, String, String, String)> {
         let needs_loader = kind == ProjectType::Mod;
-        let jobs: Vec<(String, String, String, String)> = self
-            .installed_mods
+        self.installed_mods
             .iter()
             .filter(|(_, record)| {
                 !record.version_id.is_empty()
@@ -605,28 +676,7 @@ impl App {
                     record.loader.clone(),
                 )
             })
-            .collect();
-        if jobs.is_empty() {
-            return;
-        }
-        let dir = dir.to_path_buf();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        self.handle.spawn(async move {
-            let mut updates = HashMap::new();
-            for (key, current, game_version, loader) in jobs {
-                let loader = (kind == ProjectType::Mod).then_some(loader.as_str());
-                if let Ok(Some((version_id, number))) =
-                    modrinth::latest_version(&key, &game_version, loader).await
-                {
-                    if version_id != current {
-                        updates.insert(key, (version_id, number));
-                    }
-                }
-            }
-            let _ = tx.send(Message::ModUpdates { dir, updates });
-            ctx.request_repaint();
-        });
+            .collect()
     }
 
     pub(crate) fn uninstall_mod(&mut self, key: &str, dir: &Path, kind: ProjectType) {
@@ -735,6 +785,10 @@ impl App {
         }
         let path = PathBuf::from(self.modpack_file.trim());
         if !path.is_file() {
+            logging::error(
+                "modpack",
+                &format!("modpack file not found: {}", path.display()),
+            );
             self.modpack_error = Some(t("modpack.error.file_not_found").to_owned());
             return;
         }
@@ -756,6 +810,12 @@ impl App {
             .map(str::to_owned)
             .unwrap_or_else(|| "modpack".to_owned());
         let (game_dir, instance_target) = self.new_instance_target(&dir, &name);
+        logging::info(&format!(
+            "modpack: submitting install of {} as {} (dir={}, with_optional={with_optional})",
+            path.display(),
+            instance_target.0,
+            dir.display()
+        ));
         let tx = self.tx.clone();
         let progress_tx = tx.clone();
         let progress_ctx = ctx.clone();
@@ -770,17 +830,27 @@ impl App {
                 game_dir: game_dir.as_deref(),
             };
             let reporter = Arc::new(move |progress: PackProgress| {
-                let _ = progress_tx.send(Message::ModpackProgress(progress.describe()));
+                if progress_tx
+                    .send(Message::ModpackProgress(progress.describe()))
+                    .is_err()
+                {
+                    // 进度回调路径不记日志；界面已退出时忽略发送失败。
+                }
                 progress_ctx.request_repaint();
             });
             let result = modpack::install_file(&path, &options, reporter)
                 .await
                 .map_err(|error| error.to_string());
-            let _ = tx.send(Message::ModpackDone {
-                dir: done_dir,
-                result,
-                instance: Some(instance_target),
-            });
+            if tx
+                .send(Message::ModpackDone {
+                    dir: done_dir,
+                    result,
+                    instance: Some(instance_target),
+                })
+                .is_err()
+            {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             done_ctx.request_repaint();
         });
     }
@@ -812,6 +882,13 @@ impl App {
             None
         };
         let offset = (page - 1) * modrinth::PAGE_SIZE;
+        logging::info(&format!(
+            "content search: type={} query={:?} game_version={} loader={} page={page} offset={offset}",
+            kind.facet(),
+            query,
+            if minecraft_version.is_empty() { "-" } else { minecraft_version.as_str() },
+            loader.unwrap_or("-")
+        ));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.handle.spawn(async move {
@@ -829,7 +906,16 @@ impl App {
                 logging::error("modrinth", &error.to_string());
                 error.message()
             });
-            let _ = tx.send(Message::ModSearch { page, result });
+            if let Ok(found) = &result {
+                logging::info(&format!(
+                    "content search page {page} returned {} of {} result(s)",
+                    found.hits.len(),
+                    found.total_hits
+                ));
+            }
+            if tx.send(Message::ModSearch { page, result }).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -838,11 +924,30 @@ impl App {
         if page == 0 || page == self.mod_page {
             return;
         }
+        logging::info(&format!("content: requested page {page}"));
         self.request_mod_page(page, ctx);
     }
 
     /// 把当前搜索结果里的图标下载到本地缓存，已缓存的跳过；每张成功后刷新界面。
     pub(crate) fn cache_result_icons(&mut self, ctx: &egui::Context) {
+        let urls = self.uncached_icon_urls();
+        if urls.is_empty() {
+            return;
+        }
+        let ctx = ctx.clone();
+        self.handle.spawn(async move {
+            for url in urls {
+                match modrinth::cache_icon(&url).await {
+                    Ok(()) => ctx.request_repaint(),
+                    // 图标缓存失败不影响列表展示，下次进入页面会重试
+                    Err(_) => {}
+                }
+            }
+        });
+    }
+
+    /// 收集尚未缓存到本地的图标地址，同一地址只保留一次。
+    fn uncached_icon_urls(&self) -> Vec<String> {
         let mut urls: Vec<String> = Vec::new();
         for hit in &self.mod_results {
             let Some(url) = &hit.icon_url else {
@@ -855,17 +960,7 @@ impl App {
                 urls.push(url.clone());
             }
         }
-        if urls.is_empty() {
-            return;
-        }
-        let ctx = ctx.clone();
-        self.handle.spawn(async move {
-            for url in urls {
-                if modrinth::cache_icon(&url).await.is_ok() {
-                    ctx.request_repaint();
-                }
-            }
-        });
+        urls
     }
 
     pub(crate) fn start_mod_install(
@@ -955,7 +1050,12 @@ impl App {
         self.handle.spawn(async move {
             // 在线安装同样用真实进度回调，而不是空回调
             let reporter = Arc::new(move |progress: PackProgress| {
-                let _ = progress_tx.send(Message::ModpackProgress(progress.describe()));
+                if progress_tx
+                    .send(Message::ModpackProgress(progress.describe()))
+                    .is_err()
+                {
+                    // 进度回调路径不记日志；界面已退出时忽略发送失败。
+                }
                 progress_ctx.request_repaint();
             });
             let result = install_modpack_from_modrinth(
@@ -967,17 +1067,27 @@ impl App {
                 &mirror,
                 game_dir.as_deref(),
                 &mut move |progress: modrinth::ContentProgress| {
-                    let _ = archive_tx.send(Message::ModpackProgress(progress.describe()));
+                    if archive_tx
+                        .send(Message::ModpackProgress(progress.describe()))
+                        .is_err()
+                    {
+                        // 进度回调路径不记日志；界面已退出时忽略发送失败。
+                    }
                     archive_ctx.request_repaint();
                 },
                 reporter,
             )
             .await;
-            let _ = tx.send(Message::ModpackDone {
-                dir: done_dir,
-                result: result.map_err(|error| error.to_string()),
-                instance: Some(instance_target),
-            });
+            if tx
+                .send(Message::ModpackDone {
+                    dir: done_dir,
+                    result: result.map_err(|error| error.to_string()),
+                    instance: Some(instance_target),
+                })
+                .is_err()
+            {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -1004,7 +1114,9 @@ impl App {
                         &loader,
                         &target,
                         &mut |progress: modrinth::ContentProgress| {
-                            let _ = tx.send(Message::ModProgress(progress.describe()));
+                            if tx.send(Message::ModProgress(progress.describe())).is_err() {
+                                // 进度回调路径不记日志；界面已退出时忽略发送失败。
+                            }
                             ctx.request_repaint();
                         },
                     )
@@ -1016,7 +1128,9 @@ impl App {
                         game_version.trim(),
                         &target,
                         &mut |progress: modrinth::ContentProgress| {
-                            let _ = tx.send(Message::ModProgress(progress.describe()));
+                            if tx.send(Message::ModProgress(progress.describe())).is_err() {
+                                // 进度回调路径不记日志；界面已退出时忽略发送失败。
+                            }
                             ctx.request_repaint();
                         },
                     )
@@ -1027,15 +1141,46 @@ impl App {
                 logging::error("content", &error.to_string());
                 error.message()
             });
-            let _ = tx.send(Message::ModInstalled {
-                dir: target,
-                game_version,
-                loader,
-                kind,
-                result,
-            });
+            if tx
+                .send(Message::ModInstalled {
+                    dir: target,
+                    game_version,
+                    loader,
+                    kind,
+                    result,
+                })
+                .is_err()
+            {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
+    }
+}
+
+/// 查询单个项目的最新可用版本；版本未变化或没有更新时返回 None。
+async fn latest_update_for(
+    key: &str,
+    current: &str,
+    game_version: &str,
+    loader: &str,
+    kind: ProjectType,
+) -> Option<(String, String)> {
+    let loader = (kind == ProjectType::Mod).then_some(loader);
+    match modrinth::latest_version(key, game_version, loader).await {
+        Ok(Some((version_id, number))) => {
+            if version_id != current {
+                Some((version_id, number))
+            } else {
+                None
+            }
+        }
+        Ok(None) => None,
+        // 单个模组查询失败不影响其余模组的检查，记录后继续
+        Err(error) => {
+            logging::error("content", &error.to_string());
+            None
+        }
     }
 }
 
@@ -1078,23 +1223,25 @@ fn list_worlds(saves_dir: &Path) -> Vec<String> {
             return Vec::new();
         }
     };
-    let mut worlds = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                logging::error("content", &error.to_string());
-                continue;
-            }
-        };
-        let path = entry.path();
-        if path.is_dir() && path.join("level.dat").is_file() {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                worlds.push(name.to_owned());
-            }
+    entries.filter_map(world_name_from_entry).collect()
+}
+
+/// 从单个目录项取出世界名；读取失败记录下来后跳过，非世界目录返回 None。
+fn world_name_from_entry(entry: std::io::Result<std::fs::DirEntry>) -> Option<String> {
+    let entry = match entry {
+        Ok(entry) => entry,
+        Err(error) => {
+            logging::error("content", &error.to_string());
+            return None;
         }
+    };
+    let path = entry.path();
+    if !path.is_dir() || !path.join("level.dat").is_file() {
+        return None;
     }
-    worlds
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
 
 /// Download a modpack from Modrinth and install it as a new instance.
@@ -1109,9 +1256,13 @@ async fn install_modpack_from_modrinth(
     archive_progress: &mut (dyn FnMut(modrinth::ContentProgress) + Send),
     reporter: Arc<dyn Fn(PackProgress) + Send + Sync>,
 ) -> Result<modpack::InstallReport, String> {
-    let cache = config::cache_dir()
-        .map(|dir| dir.join("modpacks"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("lyys-modpacks"));
+    let cache = match config::cache_dir() {
+        Ok(dir) => dir.join("modpacks"),
+        Err(error) => {
+            logging::error("config", &format!("cannot resolve cache dir: {error}"));
+            std::env::temp_dir().join("lyys-modpacks")
+        }
+    };
     let archive = cache.join(format!("{}.mrpack", safe_file_name(project)));
     let loader = (!loader.trim().is_empty()).then_some(loader);
     modrinth::download_primary_file(project, game_version, loader, &archive, archive_progress)

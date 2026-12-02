@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::instance::InstanceLayout;
+use super::logging;
 
 const CONFIG_FILE: &str = "config.json";
 const DATA_DIR_ENV: &str = "LYYS_DATA_DIR";
@@ -115,10 +116,27 @@ impl LauncherConfig {
     pub fn load() -> Result<Self, ConfigError> {
         let path = path()?;
         if !path.is_file() {
+            logging::info(&format!(
+                "config not found at {}, using defaults",
+                path.display()
+            ));
             return Ok(Self::default());
         }
-        let mut config: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let mut config: Self = serde_json::from_slice(&fs::read(&path)?).map_err(|error| {
+            logging::error(
+                "config",
+                &format!("failed to parse {}: {error}", path.display()),
+            );
+            ConfigError::Parse(error)
+        })?;
         config.migrate();
+        logging::info(&format!(
+            "config loaded from {}: dirs={}, active={}, layout={:?}",
+            path.display(),
+            config.minecraft_dirs.len(),
+            config.active_minecraft_dir,
+            config.active_layout()
+        ));
         Ok(config)
     }
 
@@ -216,10 +234,17 @@ impl LauncherConfig {
             fs::rename(&temp, &path)?;
             Ok(())
         })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temp);
+        if written.is_err() && fs::remove_file(&temp).is_err() {
+            // 写配置失败后尽力清理临时文件，清理失败不影响错误返回。
         }
         written?;
+        logging::info(&format!(
+            "config saved to {}: dirs={}, active={}, layout={:?}",
+            path.display(),
+            self.minecraft_dirs.len(),
+            self.active_minecraft_dir,
+            self.active_layout()
+        ));
         Ok(path)
     }
 
@@ -268,6 +293,7 @@ impl LauncherConfig {
         if path.is_empty() {
             return;
         }
+        let mut added = false;
         let index = match self.dir_index(path) {
             Some(index) => index,
             None => {
@@ -277,10 +303,17 @@ impl LauncherConfig {
                     layout: InstanceLayout::Version,
                     ..Default::default()
                 });
+                added = true;
                 self.minecraft_dirs.len() - 1
             }
         };
         self.active_minecraft_dir = self.minecraft_dirs[index].path.trim().to_owned();
+        logging::info(&format!(
+            "config: minecraft dir selected: {} (new={added}, dirs={}, layout={:?})",
+            self.active_minecraft_dir,
+            self.minecraft_dirs.len(),
+            self.minecraft_dirs[index].layout
+        ));
     }
 
     /// 登记 `path`（若尚未登记），不改变当前目录。
@@ -295,6 +328,10 @@ impl LauncherConfig {
             layout: InstanceLayout::Version,
             ..Default::default()
         });
+        logging::info(&format!(
+            "config: minecraft dir registered: {path} (dirs={})",
+            self.minecraft_dirs.len()
+        ));
     }
 
     /// 指定目录的布局；目录未登记时返回 None。
@@ -317,6 +354,10 @@ impl LauncherConfig {
         self.select_dir(path);
         if let Some(dir) = self.active_dir_mut() {
             dir.layout = layout;
+            logging::info(&format!(
+                "config: layout for {} set to {:?}",
+                self.active_minecraft_dir, layout
+            ));
         }
     }
 

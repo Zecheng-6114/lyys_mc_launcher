@@ -61,6 +61,10 @@ impl App {
                         .clicked()
                     {
                         self.launch_version = instance.id.clone();
+                        logging::info(&format!(
+                            "launch: selected instance {}",
+                            instance.id
+                        ));
                     }
                 }
             });
@@ -125,6 +129,10 @@ impl App {
     pub(crate) fn start_launch(&mut self, ctx: &egui::Context) {
         let key = self.launch_version.trim().to_owned();
         let Some(entry) = self.instance_entry(&key).cloned() else {
+            logging::error(
+                "launch",
+                &format!("launch rejected: instance '{key}' not found"),
+            );
             self.log.push(t("launch.select_first").to_owned());
             return;
         };
@@ -136,6 +144,10 @@ impl App {
         let java_candidates = self.java_candidates();
         let isolate = if entry.managed { false } else { self.effective_isolate(&key) };
         let memory_mb = self.effective_memory(&key);
+        logging::info(&format!(
+            "launch requested: version={version}, dir={}, isolate={isolate}, memory_mb={memory_mb}",
+            game_dir.as_deref().unwrap_or(&dir).display()
+        ));
         let auth = Arc::clone(&self.auth);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -160,8 +172,12 @@ impl App {
                 }
                 Err(error) => error,
             };
-            let _ = tx.send(Message::Log(line));
-            let _ = tx.send(Message::TaskDone(Task::Launch));
+            if tx.send(Message::Log(line)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
+            if tx.send(Message::TaskDone(Task::Launch)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }

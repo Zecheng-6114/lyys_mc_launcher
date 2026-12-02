@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use store::{MicrosoftAccount, Store, StoredAccount};
 
+use crate::core::logging;
 use crate::core::region::{self, Region};
 
 pub use error::AuthError;
@@ -45,12 +46,45 @@ impl Auth {
     where
         F: FnMut(&DeviceCodePrompt),
     {
-        let request = oauth::request_device_code(&self.client, CLIENT_ID).await?;
+        let request = oauth::request_device_code(&self.client, CLIENT_ID)
+            .await
+            .map_err(|error| {
+                logging::error("auth", &format!("device code request failed: {error}"));
+                error
+            })?;
+        logging::info("auth: device code issued, waiting for user authorization");
         on_prompt(&request.prompt);
-        let tokens = oauth::poll_device_token(&self.client, CLIENT_ID, &request).await?;
-        let xbox_user = xbox::user_token(&self.client, &tokens.access_token).await?;
-        let xsts = xbox::xsts_token(&self.client, &xbox_user.token).await?;
-        let credentials = minecraft::authenticate(&self.client, &xsts.token, &xsts.uhs).await?;
+        let tokens = oauth::poll_device_token(&self.client, CLIENT_ID, &request)
+            .await
+            .map_err(|error| {
+                logging::error("auth", &format!("device code authorization failed: {error}"));
+                error
+            })?;
+        logging::info("auth: device code authorized, exchanging tokens");
+        let xbox_user = xbox::user_token(&self.client, &tokens.access_token)
+            .await
+            .map_err(|error| {
+                logging::error("auth", &format!("Xbox user token request failed: {error}"));
+                error
+            })?;
+        logging::info("auth: Xbox user token obtained");
+        let xsts = xbox::xsts_token(&self.client, &xbox_user.token)
+            .await
+            .map_err(|error| {
+                logging::error("auth", &format!("XSTS token request failed: {error}"));
+                error
+            })?;
+        logging::info("auth: XSTS token obtained");
+        let credentials = minecraft::authenticate(&self.client, &xsts.token, &xsts.uhs)
+            .await
+            .map_err(|error| {
+                logging::error("auth", &format!("Minecraft authentication failed: {error}"));
+                error
+            })?;
+        logging::info(&format!(
+            "auth: logged in as {} ({})",
+            credentials.profile.name, credentials.profile.id
+        ));
 
         let now = unix_now();
         let account = MicrosoftAccount {
@@ -64,6 +98,10 @@ impl Auth {
         };
         self.store.save_microsoft(&account)?;
         self.ensure_active(&account.profile.id)?;
+        logging::info(&format!(
+            "auth: Microsoft account stored: {} ({})",
+            account.profile.name, account.profile.id
+        ));
         Ok(AccountSession {
             profile: account.profile,
             state: account.state,
@@ -73,10 +111,18 @@ impl Auth {
     pub async fn add_offline(&self, name: &str) -> Result<AccountSession, AuthError> {
         let profile = offline::profile(name)?;
         if !self.offline_allowed().await? {
+            logging::error(
+                "auth",
+                &format!("offline account {name} rejected: Microsoft login required"),
+            );
             return Err(AuthError::OfflineRequiresLogin);
         }
         self.store.save_offline(&profile)?;
         self.ensure_active(&profile.id)?;
+        logging::info(&format!(
+            "auth: offline account created: {} ({})",
+            profile.name, profile.id
+        ));
         Ok(AccountSession {
             profile,
             state: SessionState::Offline,
@@ -114,7 +160,9 @@ impl Auth {
             return Some(*region);
         }
         let region = region::detect(&self.client).await?;
-        let _ = self.region.set(region);
+        if self.region.set(region).is_err() {
+            // 并发检测时其他任务可能已写入，保持先写入的值。
+        }
         Some(self.region.get().copied().unwrap_or(region))
     }
 
@@ -151,16 +199,22 @@ impl Auth {
 
     pub fn set_active(&self, uuid: &str) -> Result<(), AuthError> {
         if self.store.find(uuid)?.is_none() {
+            logging::error("auth", &format!("cannot switch to unknown account: {uuid}"));
             return Err(AuthError::UnknownAccount(uuid.to_owned()));
         }
-        self.store.set_active(uuid)
+        self.store.set_active(uuid)?;
+        logging::info(&format!("auth: active account switched to {uuid}"));
+        Ok(())
     }
 
     pub fn remove(&self, uuid: &str) -> Result<(), AuthError> {
         if self.store.find(uuid)?.is_none() {
+            logging::error("auth", &format!("cannot remove unknown account: {uuid}"));
             return Err(AuthError::UnknownAccount(uuid.to_owned()));
         }
-        self.store.remove(uuid)
+        self.store.remove(uuid)?;
+        logging::info(&format!("auth: account removed: {uuid}"));
+        Ok(())
     }
 
     pub async fn current_game_token(&self) -> Result<GameToken, AuthError> {
@@ -219,6 +273,10 @@ impl Auth {
         if matches!(result, Err(AuthError::NeedsRelogin)) {
             account.state = SessionState::NeedsRelogin;
             self.store.save_microsoft(account)?;
+            logging::error(
+                "auth",
+                &format!("account {} requires re-login", account.profile.name),
+            );
         }
         result
     }
@@ -236,7 +294,12 @@ impl Auth {
         account.mc_access_token = credentials.access_token;
         account.mc_access_expires_at = now + credentials.expires_in;
         account.state = SessionState::Valid;
-        self.store.save_microsoft(account)
+        self.store.save_microsoft(account)?;
+        logging::info(&format!(
+            "auth: tokens refreshed for {} ({})",
+            account.profile.name, account.profile.id
+        ));
+        Ok(())
     }
 }
 

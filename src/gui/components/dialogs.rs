@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::core::i18n::t;
+use crate::core::logging;
 use crate::gui::app::App;
 
 impl App {
@@ -21,10 +22,18 @@ impl App {
                         .desired_width(420.0),
                 );
             });
-            ui.checkbox(
-                &mut self.modpack_with_optional,
-                t("modpack.file.optional"),
-            );
+            if ui
+                .checkbox(
+                    &mut self.modpack_with_optional,
+                    t("modpack.file.optional"),
+                )
+                .changed()
+            {
+                logging::info(&format!(
+                    "modpack: optional files toggled to {}",
+                    self.modpack_with_optional
+                ));
+            }
             ui.add_space(8.0);
             if ui
                 .add_enabled(

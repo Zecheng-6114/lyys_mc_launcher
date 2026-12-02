@@ -21,16 +21,18 @@ static LOG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 /// Open `<data>/log/launcher.log`. Logging stays silently disabled when the
 /// file cannot be created; the launcher must not fail because of its own log.
 pub fn init() {
-    let file = config::log_dir()
-        .and_then(|dir| {
-            std::fs::create_dir_all(&dir)?;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(LOG_FILE))
-                .map_err(config::ConfigError::from)
-        })
-        .ok();
+    // 日志文件无法创建时只能降级为不落盘，此时也没有可用的日志通道来报错。
+    let file = match config::log_dir().and_then(|dir| {
+        std::fs::create_dir_all(&dir)?;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(LOG_FILE))
+            .map_err(config::ConfigError::from)
+    }) {
+        Ok(file) => Some(file),
+        Err(_) => None,
+    };
     LOG.get_or_init(|| Mutex::new(file));
 }
 
@@ -49,7 +51,13 @@ fn write_line(level: &str, code: Option<&str>, message: &str) {
     let Some(file) = guard.as_mut() else { return };
     let code = code.map(|code| format!(" code={code}")).unwrap_or_default();
     let line = format!("{} {level}{code} {message}\n", timestamp_utc());
-    let _ = file.write_all(line.as_bytes()).and_then(|_| file.flush());
+    if file
+        .write_all(line.as_bytes())
+        .and_then(|_| file.flush())
+        .is_err()
+    {
+        // 日志写入失败时无处上报，也不能递归记录，只能忽略。
+    }
 }
 
 /// UTC timestamp built from the epoch seconds directly, avoiding an extra

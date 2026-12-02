@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::core::config;
 use crate::core::i18n::tf;
+use crate::core::logging;
 
 const SEARCH_URL: &str = "https://api.modrinth.com/v2/search";
 const VERSION_URL: &str = "https://api.modrinth.com/v2/version";
@@ -224,6 +225,14 @@ impl InstallOutcome {
 
 /// Search Modrinth for projects of `request.project_type` matching the filters.
 pub async fn search(request: ModSearchRequest<'_>) -> Result<ModSearchResult, ModrinthError> {
+    logging::info(&format!(
+        "modrinth search: type={}, query='{}', game_version={}, loader={}, offset={}",
+        request.project_type.facet(),
+        request.query,
+        request.game_version.unwrap_or(""),
+        request.loader.unwrap_or(""),
+        request.offset
+    ));
     let mut facets: Vec<Vec<String>> =
         vec![vec![format!("project_type:{}", request.project_type.facet())]];
     if let Some(game_version) = request.game_version.filter(|value| !value.trim().is_empty()) {
@@ -233,9 +242,14 @@ pub async fn search(request: ModSearchRequest<'_>) -> Result<ModSearchResult, Mo
         facets.push(vec![format!("categories:{loader}")]);
     }
 
+    // facet 是字符串数组的数组，序列化不会失败；失败时保持空串，与旧行为一致。
+    let facets_json = match serde_json::to_string(&facets) {
+        Ok(value) => value,
+        Err(_) => String::new(),
+    };
     let params: Vec<(&str, String)> = vec![
         ("query", request.query.to_owned()),
-        ("facets", serde_json::to_string(&facets).unwrap_or_default()),
+        ("facets", facets_json),
         ("offset", request.offset.to_string()),
         ("limit", PAGE_SIZE.to_string()),
     ];
@@ -248,6 +262,13 @@ pub async fn search(request: ModSearchRequest<'_>) -> Result<ModSearchResult, Mo
         .json::<SearchResponse>()
         .await?;
 
+    logging::info(&format!(
+        "modrinth search returned {} hits (total {}) for type={}, offset={}",
+        response.hits.len(),
+        response.total_hits,
+        request.project_type.facet(),
+        request.offset
+    ));
     Ok(ModSearchResult {
         hits: response.hits,
         total_hits: response.total_hits,
@@ -347,7 +368,9 @@ fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<(), ModrinthError> {
     let seq = CONTENT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!("{stem}.{}.{seq}.part", std::process::id()));
     std::fs::write(&temp, bytes)?;
-    let _ = std::fs::rename(&temp, path);
+    if std::fs::rename(&temp, path).is_err() {
+        // 缓存写入失败不影响本次安装，忽略改名错误。
+    }
     Ok(())
 }
 
@@ -390,8 +413,11 @@ async fn resolve_version(
     loader: &str,
 ) -> Result<Option<ModVersion>, ModrinthError> {
     if let Some(version_id) = pinned {
-        if let Ok(version) = fetch_version(client, version_id).await {
-            return Ok(Some(version));
+        match fetch_version(client, version_id).await {
+            Ok(version) => return Ok(Some(version)),
+            Err(error) => logging::info(&format!(
+                "pinned version {version_id} unavailable for {project_id}: {error}; falling back"
+            )),
         }
     }
     Ok(fetch_versions(client, project_id, game_version, Some(loader))
@@ -439,12 +465,23 @@ async fn install_project(
         if auto {
             return Ok(None);
         }
+        logging::error(
+            "modrinth",
+            &format!(
+                "no compatible version for {project_id} (game_version={}, loader={})",
+                scope.game_version, scope.loader
+            ),
+        );
         return Err(ModrinthError::NoCompatibleVersion(project_id.to_owned()));
     };
     let Some(file) = take_primary_file(&mut version.files) else {
         if auto {
             return Ok(None);
         }
+        logging::error(
+            "modrinth",
+            &format!("version {} of {project_id} has no downloadable file", version.id),
+        );
         return Err(ModrinthError::NoFile(project_id.to_owned()));
     };
 
@@ -479,6 +516,15 @@ async fn install_project(
             .map(|(dependency, _)| dependency.clone())
             .collect(),
     };
+    logging::info(&format!(
+        "modrinth installed {}: version={} ({}) file={} dir={} required_deps={}",
+        installed.project_id,
+        installed.version_id,
+        installed.version_number,
+        installed.filename,
+        scope.mods_dir.display(),
+        installed.dependencies.len()
+    ));
     Ok(Some((installed, required)))
 }
 
@@ -490,6 +536,10 @@ pub async fn install_with_dependencies(
     mods_dir: &Path,
     progress: &mut (dyn FnMut(ContentProgress) + Send),
 ) -> Result<InstallOutcome, ModrinthError> {
+    logging::info(&format!(
+        "modrinth install started: project={project}, game_version={game_version}, loader={loader}, dir={}",
+        mods_dir.display()
+    ));
     let client = client()?;
     std::fs::create_dir_all(mods_dir)?;
     let scope = InstallScope {
@@ -531,6 +581,20 @@ pub async fn install_with_dependencies(
         }
     }
 
+    logging::info(&format!(
+        "modrinth install finished: project={project}, installed={}, skipped={}",
+        installed.len(),
+        skipped.len()
+    ));
+    if !skipped.is_empty() {
+        logging::error(
+            "modrinth",
+            &format!(
+                "skipped required dependencies for {project}: {}",
+                skipped.join(", ")
+            ),
+        );
+    }
     Ok(InstallOutcome { installed, skipped })
 }
 
@@ -541,16 +605,30 @@ pub async fn install_content(
     target_dir: &Path,
     progress: &mut (dyn FnMut(ContentProgress) + Send),
 ) -> Result<InstallOutcome, ModrinthError> {
+    logging::info(&format!(
+        "modrinth content install started: project={project}, game_version={game_version}, dir={}",
+        target_dir.display()
+    ));
     let client = client()?;
     std::fs::create_dir_all(target_dir)?;
     let versions = fetch_versions(&client, project, game_version, None).await?;
     let Some(version) = versions.into_iter().next() else {
+        logging::error(
+            "modrinth",
+            &format!("no compatible version for {project} (game_version={game_version})"),
+        );
         return Err(ModrinthError::NoCompatibleVersion(project.to_owned()));
     };
     let mut files = version.files;
     let file = match files.iter().position(|file| file.primary) {
         Some(index) => files.remove(index),
-        None if files.is_empty() => return Err(ModrinthError::NoFile(project.to_owned())),
+        None if files.is_empty() => {
+            logging::error(
+                "modrinth",
+                &format!("version {} of {project} has no downloadable file", version.id),
+            );
+            return Err(ModrinthError::NoFile(project.to_owned()));
+        }
         None => files.remove(0),
     };
     let filename = sanitize_filename(&file.filename);
@@ -562,6 +640,13 @@ pub async fn install_content(
         progress,
     )
     .await?;
+    logging::info(&format!(
+        "modrinth content installed: project={project}, version={} ({}) file={} dir={}",
+        version.id,
+        version.version_number,
+        filename,
+        target_dir.display()
+    ));
     Ok(InstallOutcome {
         installed: vec![InstalledMod {
             project_id: project.to_owned(),
@@ -588,15 +673,37 @@ pub async fn download_primary_file(
     let client = client()?;
     let versions = fetch_versions(&client, project, game_version, loader).await?;
     let Some(version) = versions.into_iter().next() else {
+        logging::error(
+            "modrinth",
+            &format!("no compatible version for {project} (game_version={game_version})"),
+        );
         return Err(ModrinthError::NoCompatibleVersion(project.to_owned()));
     };
     let mut files = version.files;
     let file = match files.iter().position(|file| file.primary) {
         Some(index) => files.remove(index),
-        None if files.is_empty() => return Err(ModrinthError::NoFile(project.to_owned())),
+        None if files.is_empty() => {
+            logging::error(
+                "modrinth",
+                &format!("version {} of {project} has no downloadable file", version.id),
+            );
+            return Err(ModrinthError::NoFile(project.to_owned()));
+        }
         None => files.remove(0),
     };
-    fetch_to_target(&client, &file, &version.id, dest, progress).await
+    logging::info(&format!(
+        "modrinth downloading {project} version {} -> {}",
+        version.id,
+        dest.display()
+    ));
+    let result = fetch_to_target(&client, &file, &version.id, dest, progress).await;
+    if let Err(error) = &result {
+        logging::error(
+            "modrinth",
+            &format!("failed to download {project} version {}: {error}", version.id),
+        );
+    }
+    result
 }
 
 /// Latest compatible version of `project`, as `(version id, version number)`.
@@ -650,7 +757,9 @@ pub async fn cache_icon(icon_url: &str) -> Result<(), ModrinthError> {
     let temp = path.with_file_name(format!("{stem}.{}.part", std::process::id()));
     std::fs::write(&temp, bytes)?;
     if let Err(error) = std::fs::rename(&temp, &path) {
-        let _ = std::fs::remove_file(&temp);
+        if std::fs::remove_file(&temp).is_err() {
+            // 临时文件清理失败不影响缓存结果，忽略即可。
+        }
         // 并发下载同一图标时目标可能已存在，此时缓存已就绪
         if !path.is_file() {
             return Err(error.into());
@@ -671,20 +780,24 @@ async fn fetch_versions(
     game_version: &str,
     loader: Option<&str>,
 ) -> Result<Vec<ModVersion>, ModrinthError> {
-    let mut params: Vec<(&str, String)> = vec![(
-        "game_versions",
-        serde_json::to_string(&[game_version]).unwrap_or_default(),
-    )];
+    // 字符串数组序列化不会失败；失败时退回空串，保持旧行为。
+    let game_versions_json = match serde_json::to_string(&[game_version]) {
+        Ok(value) => value,
+        Err(_) => String::new(),
+    };
+    let mut params: Vec<(&str, String)> = vec![("game_versions", game_versions_json)];
     if let Some(loader) = loader.filter(|loader| !loader.trim().is_empty()) {
-        params.push((
-            "loaders",
-            serde_json::to_string(&[loader]).unwrap_or_default(),
-        ));
+        let loaders_json = match serde_json::to_string(&[loader]) {
+            Ok(value) => value,
+            Err(_) => String::new(),
+        };
+        params.push(("loaders", loaders_json));
     }
     let url = format!("https://api.modrinth.com/v2/project/{project}/version");
     let response = client.get(url).query(&params).send().await?;
     // 404 意味着项目名写错，直接给出项目标识而不是原始 URL
     if response.status() == reqwest::StatusCode::NOT_FOUND {
+        logging::error("modrinth", &format!("project not found: {project}"));
         return Err(ModrinthError::ProjectNotFound(project.to_owned()));
     }
     Ok(response.error_for_status()?.json::<Vec<ModVersion>>().await?)

@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::core::i18n::{t, tf};
+use crate::core::logging;
 use crate::core::modrinth::{self, ModSearchHit, ProjectType};
 use crate::gui::app::ModAction;
 
@@ -110,7 +111,7 @@ fn mod_result_actions(
         } else {
             None
         };
-        ui.hyperlink_to(
+        let link = ui.hyperlink_to(
             t("content.open_modrinth"),
             format!(
                 "https://modrinth.com/{}/{}",
@@ -118,6 +119,12 @@ fn mod_result_actions(
                 hit.slug
             ),
         );
+        if link.clicked() {
+            logging::info(&format!(
+                "content: opened modrinth page for {}",
+                hit.slug
+            ));
+        }
         action
     })
     .inner

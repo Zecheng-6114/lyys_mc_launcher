@@ -11,6 +11,8 @@ use std::process::Command;
 
 use mc_launcher_core::utils::java::find_system_java_versions;
 
+use super::logging;
+
 /// One Java runtime found on this machine.
 #[derive(Clone, Debug)]
 pub struct JavaRuntime {
@@ -27,6 +29,11 @@ pub struct JavaRuntime {
 /// `configured` holds executables (or Java homes) remembered by the user; they
 /// are probed in addition to the usual installation locations.
 pub fn discover(minecraft_dir: &Path, configured: &[String]) -> Vec<JavaRuntime> {
+    logging::info(&format!(
+        "java scan started: minecraft_dir={}, configured={}",
+        minecraft_dir.display(),
+        configured.len()
+    ));
     let mut runtimes = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -74,6 +81,10 @@ pub fn discover(minecraft_dir: &Path, configured: &[String]) -> Vec<JavaRuntime>
             .cmp(&left.major)
             .then_with(|| version_key(&right.version).cmp(&version_key(&left.version)))
     });
+    logging::info(&format!(
+        "java scan finished: {} runtimes found",
+        runtimes.len()
+    ));
     runtimes
 }
 
@@ -127,12 +138,32 @@ pub fn select(minecraft_dir: &Path, required: u32, configured: &[String]) -> Opt
         .iter()
         .find(|runtime| runtime.major == required)
     {
+        logging::info(&format!(
+            "java selected for requirement {required}: {} ({})",
+            exact.executable.display(),
+            exact.version
+        ));
         return Some(exact.clone());
     }
-    runtimes
+    let candidates = runtimes.len();
+    let selected = runtimes
         .into_iter()
         .filter(|runtime| compatible(required, runtime.major))
-        .min_by_key(|runtime| runtime.major)
+        .min_by_key(|runtime| runtime.major);
+    match &selected {
+        Some(runtime) => logging::info(&format!(
+            "java selected for requirement {required}: {} ({})",
+            runtime.executable.display(),
+            runtime.version
+        )),
+        None => logging::error(
+            "java",
+            &format!(
+                "no compatible java found for requirement {required} ({candidates} candidates)"
+            ),
+        ),
+    }
+    selected
 }
 
 /// Major version of a Java executable, when it can be probed.

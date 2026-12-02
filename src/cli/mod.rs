@@ -539,6 +539,7 @@ pub async fn run() -> Result<(), CliError> {
         command_name(&command),
         language.code()
     ));
+    log_command_params(&command);
     let result = match command {
         Some(Command::Account(args)) => run_account(args.action).await,
         Some(Command::Install(args)) => run_install(args).await,
@@ -561,10 +562,13 @@ pub async fn run() -> Result<(), CliError> {
 
 /// 在解析参数之前选定终端语言：配置读取失败不应阻断命令执行，退回系统语言探测。
 fn detect_language() -> i18n::Language {
-    LauncherConfig::load()
-        .ok()
-        .and_then(|config| i18n::Language::from_code(&config.language))
-        .unwrap_or_else(i18n::Language::detect)
+    match LauncherConfig::load() {
+        Ok(config) => {
+            i18n::Language::from_code(&config.language).unwrap_or_else(i18n::Language::detect)
+        }
+        // 配置读取失败不阻断命令执行，退回系统语言探测。
+        Err(_) => i18n::Language::detect(),
+    }
 }
 
 /// 把命令结果记入文件日志；错误本身的终端输出由入口统一处理。
@@ -591,6 +595,209 @@ fn command_name(command: &Option<Command>) -> &'static str {
         #[cfg(feature = "self-update")]
         Some(Command::Update(_)) => "update",
         Some(Command::Gui) | None => "gui",
+    }
+}
+
+/// 子命令执行前记录参数摘要；命令名已由启动行记录，这里只补充关键参数。
+fn log_command_params(command: &Option<Command>) {
+    match command {
+        Some(Command::Account(args)) => log_account_params(&args.action),
+        Some(Command::Install(args)) => log_install_params(args),
+        Some(Command::Launch(args)) => log_launch_params(args),
+        Some(Command::Instance(args)) => log_instance_params(&args.action),
+        Some(Command::Search(args)) => log_search_params(args),
+        Some(Command::Download(args)) => log_download_params(args),
+        Some(Command::Modpack(args)) => log_modpack_params(&args.action),
+        Some(Command::Server(args)) => log_server_params(&args.action),
+        Some(Command::Config(args)) => log_config_params(&args.action),
+        Some(Command::List) | Some(Command::Java) | Some(Command::Gui) | None => {}
+        #[cfg(feature = "self-update")]
+        Some(Command::Update(args)) => logging::info(&format!("update check only {}", args.check)),
+    }
+}
+
+fn log_account_params(action: &AccountAction) {
+    let action = match action {
+        AccountAction::Login => "login",
+        AccountAction::Offline { .. } => "offline",
+        AccountAction::List => "list",
+        AccountAction::Use { .. } => "use",
+        AccountAction::Remove { .. } => "remove",
+        AccountAction::Current => "current",
+    };
+    logging::info(&format!("account action {action}"));
+}
+
+fn log_install_params(args: &InstallArgs) {
+    logging::info(&format!(
+        "install version {}, loader {}, loader version {}, minecraft dir {}, name {}",
+        args.version,
+        args.loader.as_deref().unwrap_or("-"),
+        args.loader_version.as_deref().unwrap_or("-"),
+        log_path(args.minecraft_dir.as_ref()),
+        args.name.as_deref().unwrap_or("-"),
+    ));
+}
+
+fn log_launch_params(args: &LaunchArgs) {
+    logging::info(&format!(
+        "launch version {}, minecraft dir {}, game dir {}, java {}, memory {}, isolate {}, no isolate {}",
+        args.version,
+        log_path(args.minecraft_dir.as_ref()),
+        log_path(args.game_dir.as_ref()),
+        log_path(args.java.as_ref()),
+        log_memory(args.memory),
+        args.isolate,
+        args.no_isolate,
+    ));
+}
+
+fn log_instance_params(action: &InstanceAction) {
+    match action {
+        InstanceAction::List => logging::info("instance action list"),
+        InstanceAction::Create {
+            version,
+            name,
+            minecraft_dir,
+        } => logging::info(&format!(
+            "instance action create, version {version}, name {}, minecraft dir {}",
+            name.as_deref().unwrap_or("-"),
+            log_path(minecraft_dir.as_ref()),
+        )),
+        InstanceAction::Remove { instance } => {
+            logging::info(&format!("instance action remove, instance {instance}"))
+        }
+    }
+}
+
+fn log_search_params(args: &SearchArgs) {
+    logging::info(&format!(
+        "search query {}, type {}, minecraft {}, loader {}",
+        args.query.as_deref().unwrap_or(""),
+        content_type_name(args.kind),
+        args.minecraft.as_deref().unwrap_or("-"),
+        args.loader.as_deref().unwrap_or("-"),
+    ));
+}
+
+fn log_download_params(args: &DownloadArgs) {
+    logging::info(&format!(
+        "download project {}, type {}, minecraft {}, minecraft dir {}, target {}, instance {}",
+        args.project,
+        content_type_name(args.kind),
+        args.minecraft,
+        log_path(args.minecraft_dir.as_ref()),
+        log_path(args.target.as_ref()),
+        args.instance.as_deref().unwrap_or("-"),
+    ));
+}
+
+fn log_modpack_params(action: &ModpackAction) {
+    match action {
+        ModpackAction::Install(args) => logging::info(&format!(
+            "modpack action install, file {}, layout {}, minecraft dir {}, name {}",
+            args.file.display(),
+            args.layout,
+            log_path(args.minecraft_dir.as_ref()),
+            args.name.as_deref().unwrap_or("-"),
+        )),
+        ModpackAction::Info { file } => {
+            logging::info(&format!("modpack action info, file {}", file.display()))
+        }
+    }
+}
+
+fn log_server_params(action: &ServerAction) {
+    match action {
+        ServerAction::Install(args) => logging::info(&format!(
+            "server action install, version {}, loader {}, loader version {}, name {}, dir {}, port {}",
+            args.version,
+            args.loader,
+            args.loader_version.as_deref().unwrap_or("-"),
+            args.name.as_deref().unwrap_or("-"),
+            log_path(args.dir.as_ref()),
+            args.port
+                .map_or_else(|| "default".to_owned(), |port| port.to_string()),
+        )),
+        ServerAction::List => logging::info("server action list"),
+        ServerAction::Remove { server } => {
+            logging::info(&format!("server action remove, server {server}"))
+        }
+        ServerAction::Start { server } => {
+            logging::info(&format!("server action start, server {server}"))
+        }
+    }
+}
+
+fn log_config_params(action: &ConfigAction) {
+    match action {
+        ConfigAction::Show => logging::info("config action show"),
+        ConfigAction::Set {
+            minecraft_dir,
+            java,
+            isolate,
+            no_isolate,
+            memory,
+        } => logging::info(&format!(
+            "config action set, minecraft dir {}, java {}, isolate {}, no isolate {}, memory {}",
+            log_path(minecraft_dir.as_ref()),
+            log_path(java.as_ref()),
+            isolate,
+            no_isolate,
+            log_memory(*memory),
+        )),
+        ConfigAction::Dir {
+            add,
+            use_dir,
+            remove,
+            name,
+            layout,
+        } => logging::info(&format!(
+            "config action dir, add {}, use {}, remove {}, name {}, layout {}",
+            log_path(add.as_ref()),
+            log_path(use_dir.as_ref()),
+            log_path(remove.as_ref()),
+            name.as_deref().unwrap_or("-"),
+            layout.as_deref().unwrap_or("-"),
+        )),
+        ConfigAction::Instance {
+            version,
+            global,
+            isolate,
+            no_isolate,
+            java,
+            memory,
+        } => logging::info(&format!(
+            "config action instance, version {}, global {}, isolate {}, no isolate {}, java {}, memory {}",
+            version,
+            global,
+            isolate,
+            no_isolate,
+            log_path(java.as_ref()),
+            log_memory(*memory),
+        )),
+    }
+}
+
+/// 日志里的可选路径统一写成 `-` 表示未指定。
+fn log_path(path: Option<&PathBuf>) -> String {
+    path.map(|path| path.display().to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// 日志里的可选内存统一写成 `auto` 表示交给 JVM 决定。
+fn log_memory(memory: Option<u32>) -> String {
+    memory.map_or_else(|| "auto".to_owned(), |memory| memory.to_string())
+}
+
+/// 内容类型的稳定英文名，供日志使用。
+fn content_type_name(kind: ContentType) -> &'static str {
+    match kind {
+        ContentType::Mod => "mod",
+        ContentType::Modpack => "modpack",
+        ContentType::Resourcepack => "resourcepack",
+        ContentType::Shader => "shader",
+        ContentType::Datapack => "datapack",
     }
 }
 
@@ -753,7 +960,9 @@ async fn install_version(
                         &[("downloaded", downloaded.as_str()), ("skipped", skipped.as_str())],
                     )
                 );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if std::io::Write::flush(&mut std::io::stdout()).is_err() {
+                    // 进度行刷新失败（例如输出管道已关闭）不影响安装。
+                }
             };
             let result = install::install_loader_with_reporter(
                 &install_dir,
@@ -851,6 +1060,7 @@ async fn run_server_install(args: ServerInstallArgs) -> Result<(), CliError> {
     .map_err(|error| CliError::Task(error.to_string()))??;
     let directory = installed.dir.display().to_string();
     server::add(&mut servers, installed)?;
+    logging::info(&format!("installed server {} in {}", name, directory));
     println!(
         "{}",
         tf(
@@ -890,6 +1100,7 @@ fn run_server_remove(key: &str) -> Result<(), CliError> {
     let Some(removed) = server::remove(&mut servers, key)? else {
         return Err(usage("cli.server.not_found", &[("server", key)]));
     };
+    logging::info(&format!("removed server {}", removed.name));
     println!(
         "{}",
         tf("cli.server.removed", &[("name", removed.name.as_str())])
@@ -907,6 +1118,7 @@ fn run_server_start(key: &str) -> Result<(), CliError> {
     }
     let directory = def.dir.display().to_string();
     let mut handle = server::process::ServerHandle::start(&def, |line| println!("{line}"))?;
+    logging::info(&format!("started server {} in {}", def.name, directory));
     println!(
         "{}",
         tf("cli.server.started", &[("dir", directory.as_str())])
@@ -929,6 +1141,7 @@ fn run_server_start(key: &str) -> Result<(), CliError> {
         }
         if let Some(status) = handle.try_wait()? {
             let status = status.to_string();
+            logging::info(&format!("server {} exited with status {}", def.name, status));
             println!(
                 "{}",
                 tf("cli.server.exited", &[("status", status.as_str())])
@@ -1011,6 +1224,12 @@ fn run_instance_create(
         layout,
         "local",
     )?;
+    logging::info(&format!(
+        "created instance {} for version {} in {}",
+        created.id(),
+        version,
+        minecraft_dir.display()
+    ));
     report_instance_created(&created);
     Ok(())
 }
@@ -1095,6 +1314,10 @@ fn run_instance_remove(query: &str) -> Result<(), CliError> {
     let id = instance.record.id.clone();
     instance::remove(&minecraft_dir, &id)?;
     println!("{}", tf("cli.instance.removed", &[("instance", id.as_str())]));
+    logging::info(&format!(
+        "removed instance {id} from {}",
+        minecraft_dir.display()
+    ));
     Ok(())
 }
 
@@ -1463,7 +1686,9 @@ async fn run_modpack_install(args: ModpackInstallArgs) -> Result<(), CliError> {
             return;
         }
         print!("\r{line}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if std::io::Write::flush(&mut std::io::stdout()).is_err() {
+            // 进度行刷新失败（例如输出管道已关闭）不影响安装。
+        }
     });
     let report = modpack::install_file(&args.file, &options, reporter)
         .await
@@ -1524,6 +1749,7 @@ fn print_modpack_install_report(report: &modpack::InstallReport) {
 async fn run_update(args: UpdateArgs) -> Result<(), CliError> {
     let current = env!("CARGO_PKG_VERSION");
     let Some(release) = update::check().await? else {
+        logging::info(&format!("launcher update check: already latest ({current})"));
         println!("{}", tf("cli.update.latest", &[("version", current)]));
         return Ok(());
     };
@@ -1535,6 +1761,10 @@ async fn run_update(args: UpdateArgs) -> Result<(), CliError> {
                 &[("current", current), ("version", release.version.as_str())],
             )
         );
+        logging::info(&format!(
+            "launcher update available: {} (current {current})",
+            release.version
+        ));
         return Ok(());
     }
     println!(

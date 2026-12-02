@@ -199,24 +199,44 @@ impl LoaderChoice {
 }
 
 pub fn run() -> Result<(), String> {
+    // 记录启动各阶段耗时，便于排查启动变慢的问题。
+    let startup = std::time::Instant::now();
+    logging::info("gui startup: begin");
     let auth = Auth::new().map_err(|error| {
         logging::error("auth", &error.to_string());
         error.to_string()
     })?;
+    logging::info(&format!(
+        "gui startup: auth ready after {} ms",
+        startup.elapsed().as_millis()
+    ));
     let handle = Handle::current();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([880.0, 620.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "LYYS MC Launcher",
         options,
         Box::new(move |cc| {
+            logging::info(&format!(
+                "gui startup: window created after {} ms",
+                startup.elapsed().as_millis()
+            ));
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(App::new(auth, handle, cc.egui_ctx.clone())))
+            let app = App::new(auth, handle, cc.egui_ctx.clone(), startup);
+            logging::info(&format!(
+                "gui startup: app state ready after {} ms",
+                startup.elapsed().as_millis()
+            ));
+            Ok(Box::new(app))
         }),
-    )
-    .map_err(|error| {
+    );
+    logging::info(&format!(
+        "gui startup: window closed after {} ms",
+        startup.elapsed().as_millis()
+    ));
+    result.map_err(|error| {
         logging::error("gui", &error.to_string());
         error.to_string()
     })
@@ -406,17 +426,26 @@ pub(crate) struct App {
     pub(crate) map_error: Option<String>,
     pub(crate) logging_in: bool,
     pub(crate) log: Vec<String>,
+    /// 启动计时起点，首帧记录后清空；仅用于排查启动耗时。
+    startup: Option<std::time::Instant>,
     #[cfg(feature = "self-update")]
     pub(crate) update_state: UpdateState,
 }
 
 impl App {
-    fn new(auth: Auth, handle: Handle, egui_ctx: egui::Context) -> Self {
+    fn new(
+        auth: Auth,
+        handle: Handle,
+        egui_ctx: egui::Context,
+        startup: std::time::Instant,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let task_tx = tx.clone();
         let task_ctx = egui_ctx;
         let tasks = TaskManager::new(move |event| {
-            let _ = task_tx.send(Message::TaskEvent(event));
+            if task_tx.send(Message::TaskEvent(event)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             task_ctx.request_repaint();
         });
         let (mut config, load_error) = match LauncherConfig::load() {
@@ -542,15 +571,28 @@ impl App {
             map_error: None,
             logging_in: false,
             log: Vec::new(),
+            startup: Some(startup),
             #[cfg(feature = "self-update")]
             update_state: UpdateState::Idle,
         };
+        logging::info(&format!(
+            "gui startup: config loaded after {} ms",
+            startup.elapsed().as_millis()
+        ));
         app.prime_cached_versions();
         if app.server_version.trim().is_empty() {
             app.server_version = app.install_version.clone();
         }
         app.reload_accounts();
+        logging::info(&format!(
+            "gui startup: accounts ready after {} ms",
+            startup.elapsed().as_millis()
+        ));
         app.scan_installed();
+        logging::info(&format!(
+            "gui startup: instances scanned after {} ms",
+            startup.elapsed().as_millis()
+        ));
         app
     }
 
@@ -616,7 +658,9 @@ impl App {
         let ctx = ctx.clone();
         self.handle.spawn(async move {
             let region = auth.region().await;
-            let _ = tx.send(Message::Region(region));
+            if tx.send(Message::Region(region)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -635,7 +679,9 @@ impl App {
         let ctx = ctx.clone();
         self.handle.spawn(async move {
             let result = update::check().await.map_err(|error| error.to_string());
-            let _ = tx.send(Message::UpdateChecked(result));
+            if tx.send(Message::UpdateChecked(result)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -655,7 +701,9 @@ impl App {
                 Ok(()) => Ok(release.version),
                 Err(error) => Err(error.to_string()),
             };
-            let _ = tx.send(Message::UpdateInstalled(result));
+            if tx.send(Message::UpdateInstalled(result)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -682,19 +730,29 @@ impl App {
     }
 
     pub(crate) fn scan_installed(&mut self) {
+        let started = std::time::Instant::now();
         let dir = self.minecraft_dir();
         self.installed_dir = dir.display().to_string();
         let scan = instance::scan(&dir);
         for warning in &scan.warnings {
             logging::error("instance", warning);
         }
-        let (mut instances, shadowed) = collect_managed_instances(&dir, scan.instances);
+        // 同一版本常被多个实例引用，按版本 id 复用解析结果，避免重复读取版本 json。
+        let mut inspected = HashMap::new();
+        let (mut instances, shadowed) =
+            collect_managed_instances(&dir, scan.instances, &mut inspected);
         match install::installed_versions(&dir) {
             Ok(versions) => {
                 self.installed_error = None;
-                instances.extend(self.collect_legacy_instances(&dir, versions, &shadowed));
+                instances.extend(self.collect_legacy_instances(
+                    &dir,
+                    versions,
+                    &shadowed,
+                    &mut inspected,
+                ));
             }
             Err(error) => {
+                logging::error("instance", &error.to_string());
                 self.installed_error = Some(error.to_string());
             }
         }
@@ -715,6 +773,12 @@ impl App {
         if stale_target {
             self.mod_instance_id = None;
         }
+        logging::info(&format!(
+            "scanned {} instances in {} ({} ms)",
+            instances.len(),
+            dir.display(),
+            started.elapsed().as_millis()
+        ));
         self.installed = instances;
     }
 
@@ -724,13 +788,14 @@ impl App {
         dir: &Path,
         ids: Vec<String>,
         shadowed: &std::collections::HashSet<String>,
+        inspected: &mut HashMap<String, (Option<&'static str>, Option<String>)>,
     ) -> Vec<InstalledInstance> {
         let mut instances = Vec::new();
         for id in ids {
             if shadowed.contains(&id) {
                 continue;
             }
-            let (loader, game_version) = inspect_instance(dir, &id);
+            let (loader, game_version) = inspect_cached(dir, &id, inspected);
             let name = self.config.instance_name(&id).to_owned();
             instances.push(InstalledInstance {
                 id: id.clone(),
@@ -881,7 +946,9 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let runtimes = java::discover(&dir, &known);
-            let _ = tx.send(Message::JavaVersions(runtimes));
+            if tx.send(Message::JavaVersions(runtimes)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -950,10 +1017,15 @@ impl App {
         let ctx = ctx.clone();
         let _ = self.handle.spawn_blocking(move || {
             let picked = rfd::FileDialog::new().pick_folder();
-            let _ = tx.send(Message::DirPicked {
-                target,
-                path: picked.map(|path| path.display().to_string()),
-            });
+            if tx
+                .send(Message::DirPicked {
+                    target,
+                    path: picked.map(|path| path.display().to_string()),
+                })
+                .is_err()
+            {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -1008,6 +1080,7 @@ impl App {
     }
 
     pub(crate) fn start_login(&mut self, ctx: &egui::Context) {
+        logging::info("account login started");
         self.logging_in = true;
         let auth = Arc::clone(&self.auth);
         let tx = self.tx.clone();
@@ -1016,13 +1089,18 @@ impl App {
         self.handle.spawn(async move {
             let result = auth
                 .login(move |prompt| {
-                    let _ = prompt_tx.send(Message::Log(tf(
-                        "gui.login.open",
-                        &[
-                            ("url", prompt.verification_uri.as_str()),
-                            ("code", prompt.user_code.as_str()),
-                        ],
-                    )));
+                    if prompt_tx
+                        .send(Message::Log(tf(
+                            "gui.login.open",
+                            &[
+                                ("url", prompt.verification_uri.as_str()),
+                                ("code", prompt.user_code.as_str()),
+                            ],
+                        )))
+                        .is_err()
+                    {
+                        // 界面已退出，接收通道关闭属于预期情况。
+                    }
                 })
                 .await;
             let line = match result {
@@ -1039,8 +1117,12 @@ impl App {
                     tf("error.login_failed", &[("error", detail.as_str())])
                 }
             };
-            let _ = tx.send(Message::Log(line));
-            let _ = tx.send(Message::TaskDone(Task::Login));
+            if tx.send(Message::Log(line)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
+            if tx.send(Message::TaskDone(Task::Login)).is_err() {
+                // 界面已退出，接收通道关闭属于预期情况。
+            }
             ctx.request_repaint();
         });
     }
@@ -1069,6 +1151,10 @@ impl App {
         version_id: Option<String>,
     ) {
         self.tasks.finish(id, ok, message.clone());
+        logging::info(&format!(
+            "install task {id} finished: ok={ok}, version={}",
+            version_id.as_deref().unwrap_or("-")
+        ));
         self.log.push(message);
         // 安装成功后创建独立实例；配置写回放在界面线程，
         // 避免后台安装线程覆盖尚未保存的设置。
@@ -1158,21 +1244,7 @@ impl App {
                     version,
                     dir.display()
                 ));
-                if let Some((id, name, layout)) = target {
-                    let mut record = instance::InstanceRecord::new(id, name, version.clone());
-                    record.source = "modpack".to_owned();
-                    record.layout = layout;
-                    if layout == InstanceLayout::Version {
-                        record.game_dir = format!("versions/{version}");
-                    }
-                    let info = format!("created modpack instance {}", record.id);
-                    self.create_instance_record(
-                        &dir,
-                        record,
-                        layout == InstanceLayout::Instance,
-                        &info,
-                    );
-                }
+                self.create_modpack_instance(&dir, &version, target);
                 self.modpack_notice =
                     Some(tf("modpack.installed", &[("version", version.as_str())]));
                 self.log
@@ -1181,17 +1253,7 @@ impl App {
                 self.scan_installed();
             }
             Err(error) => {
-                if let Some((id, _, _)) = target {
-                    // 安装可能已在磁盘建出实例目录；从未建出时 NotFound 属预期，不必记日志。
-                    if let Err(error) = instance::remove(&dir, &id) {
-                        if !matches!(error, instance::InstanceError::NotFound(_)) {
-                            logging::error(
-                                "instance",
-                                &format!("failed to clean up instance {id}: {error}"),
-                            );
-                        }
-                    }
-                }
+                self.cleanup_modpack_instance(&dir, &target);
                 logging::error("modpack", &error);
                 let line = tf("error.modpack_failed", &[("error", error.as_str())]);
                 self.modpack_error = Some(line.clone());
@@ -1200,9 +1262,51 @@ impl App {
         }
     }
 
+    /// 按安装时登记的布局为整合包创建实例记录；target 为空表示不建实例。
+    fn create_modpack_instance(
+        &mut self,
+        dir: &Path,
+        version: &str,
+        target: Option<(String, String, InstanceLayout)>,
+    ) {
+        if let Some((id, name, layout)) = target {
+            let mut record = instance::InstanceRecord::new(id, name, version.to_owned());
+            record.source = "modpack".to_owned();
+            record.layout = layout;
+            if layout == InstanceLayout::Version {
+                record.game_dir = format!("versions/{version}");
+            }
+            let info = format!("created modpack instance {}", record.id);
+            self.create_instance_record(dir, record, layout == InstanceLayout::Instance, &info);
+        }
+    }
+
+    /// 整合包安装失败后回收半成品实例目录。
+    fn cleanup_modpack_instance(
+        &self,
+        dir: &Path,
+        target: &Option<(String, String, InstanceLayout)>,
+    ) {
+        if let Some((id, _, _)) = target {
+            // 安装可能已在磁盘建出实例目录；从未建出时 NotFound 属预期，不必记日志。
+            if let Err(error) = instance::remove(dir, id) {
+                if !matches!(error, instance::InstanceError::NotFound(_)) {
+                    logging::error(
+                        "instance",
+                        &format!("failed to clean up instance {id}: {error}"),
+                    );
+                }
+            }
+        }
+    }
+
     /// 文件夹选择框结果写回；取消时只在日志面板提示。
     fn handle_dir_picked(&mut self, target: DirPickTarget, path: Option<String>) {
         self.dir_picking = false;
+        match &path {
+            Some(path) => logging::info(&format!("directory picked: {path}")),
+            None => logging::info("directory pick cancelled"),
+        }
         match path {
             Some(path) => match target {
                 DirPickTarget::NewDir => self.new_dir_path = path,
@@ -1236,6 +1340,7 @@ impl App {
         self.offline_adding = false;
         match result {
             Ok(()) => {
+                logging::info(&format!("offline account added: {name}"));
                 if self.offline_name.trim() == name.as_str() {
                     self.offline_name.clear();
                 }
@@ -1256,6 +1361,11 @@ impl App {
         match result {
             Ok(def) => {
                 let directory = def.dir.clone();
+                logging::info(&format!(
+                    "server installed: {} in {}",
+                    def.name,
+                    directory.display()
+                ));
                 match server::load() {
                     Ok(mut list) => {
                         if let Err(error) = server::add(&mut list, def.clone()) {
@@ -1290,8 +1400,14 @@ impl App {
     #[cfg(feature = "self-update")]
     fn handle_update_checked(&mut self, result: Result<Option<Release>, String>) {
         self.update_state = match result {
-            Ok(Some(release)) => UpdateState::Available(release),
-            Ok(None) => UpdateState::UpToDate,
+            Ok(Some(release)) => {
+                logging::info(&format!("launcher update available: {}", release.version));
+                UpdateState::Available(release)
+            }
+            Ok(None) => {
+                logging::info("launcher update check: already latest");
+                UpdateState::UpToDate
+            }
             Err(error) => {
                 logging::error("update", &error);
                 UpdateState::Failed(error)
@@ -1317,20 +1433,25 @@ impl App {
         self.versions_loading = false;
         match result {
             Ok(versions) => {
+                logging::info(&format!("loaded {} minecraft version(s)", versions.len()));
                 install::store_versions(&versions);
                 self.versions = versions;
                 self.versions_error = None;
-                if self.install_version.trim().is_empty() {
-                    if let Some(latest) = self.versions.iter().find(|entry| entry.kind == "release")
-                    {
-                        self.install_version = latest.id.clone();
-                    }
-                }
-                if self.server_version.trim().is_empty() {
-                    self.server_version = self.install_version.clone();
-                }
+                self.apply_default_versions();
             }
             Err(error) => self.versions_error = Some(error),
+        }
+    }
+
+    /// 版本列表首次加载后为安装页与服务端页预填默认版本，已有的选择不覆盖。
+    fn apply_default_versions(&mut self) {
+        if self.install_version.trim().is_empty() {
+            if let Some(latest) = self.versions.iter().find(|entry| entry.kind == "release") {
+                self.install_version = latest.id.clone();
+            }
+        }
+        if self.server_version.trim().is_empty() {
+            self.server_version = self.install_version.clone();
         }
     }
 
@@ -1341,6 +1462,12 @@ impl App {
     ) {
         match result {
             Ok(versions) => {
+                logging::info(&format!(
+                    "loaded {} {} loader version(s) for {}",
+                    versions.len(),
+                    key.0.label(),
+                    key.1
+                ));
                 if let Some(kind) = key.0.kind() {
                     install::store_loader_versions(kind, &key.1, &versions);
                 }
@@ -1368,6 +1495,10 @@ impl App {
         self.mod_searching = false;
         match result {
             Ok(result) => {
+                logging::info(&format!(
+                    "mod search returned {} result(s) on page {page}",
+                    result.hits.len()
+                ));
                 self.mod_page = page;
                 self.mod_results = result.hits;
                 self.mod_total = result.total_hits;
@@ -1496,6 +1627,11 @@ impl App {
     }
 
     fn handle_mod_updates(&mut self, dir: PathBuf, updates: HashMap<String, (String, String)>) {
+        logging::info(&format!(
+            "mod update check: {} update(s) for {}",
+            updates.len(),
+            dir.display()
+        ));
         if dir.display().to_string() == self.installed_mods_dir {
             self.mod_updates = updates
                 .into_iter()
@@ -1576,6 +1712,20 @@ fn inspect_instance(minecraft_dir: &Path, version_id: &str) -> (Option<&'static 
     (loader, game_version)
 }
 
+/// 同一次扫描中按版本 id 复用解析结果：多个实例共用同一版本时只读一次 json。
+fn inspect_cached(
+    minecraft_dir: &Path,
+    version_id: &str,
+    cache: &mut HashMap<String, (Option<&'static str>, Option<String>)>,
+) -> (Option<&'static str>, Option<String>) {
+    if let Some(inspected) = cache.get(version_id) {
+        return inspected.clone();
+    }
+    let inspected = inspect_instance(minecraft_dir, version_id);
+    cache.insert(version_id.to_owned(), inspected.clone());
+    inspected
+}
+
 /// 读取版本 json；缺失由调用方的 runtime-missing 日志覆盖，其余 IO 失败需留痕。
 fn read_version_json(path: &Path) -> Option<String> {
     match std::fs::read_to_string(path) {
@@ -1609,6 +1759,11 @@ fn json_loader_tag(json: &str) -> Option<&'static str> {
 
 /// 游戏版本优先取 inheritsFrom；json 损坏时退回版本 id，与解析不到时行为一致。
 fn json_game_version(json: &str, version_id: &str, path: &Path) -> Option<String> {
+    // 没有 inheritsFrom 时结果固定是版本 id；版本 json 可能有数 MB，
+    // 启动扫描时没必要为了一个必然的回退值解析整份文件。
+    if !json.contains("\"inheritsFrom\"") {
+        return Some(version_id.to_owned());
+    }
     match serde_json::from_str::<serde_json::Value>(json) {
         Ok(value) => value
             .get("inheritsFrom")
@@ -1630,6 +1785,7 @@ fn json_game_version(json: &str, version_id: &str, path: &Path) -> Option<String
 fn collect_managed_instances(
     dir: &Path,
     entries: Vec<instance::Instance>,
+    inspected: &mut HashMap<String, (Option<&'static str>, Option<String>)>,
 ) -> (Vec<InstalledInstance>, std::collections::HashSet<String>) {
     let mut instances = Vec::new();
     let mut shadowed = std::collections::HashSet::new();
@@ -1641,7 +1797,8 @@ fn collect_managed_instances(
             );
         }
         shadowed.insert(entry.record.version_id.clone());
-        let (loader, game_version) = inspect_instance(dir, &entry.record.version_id);
+        let (loader, game_version) =
+            inspect_cached(dir, &entry.record.version_id, inspected);
         instances.push(InstalledInstance {
             id: entry.record.id.clone(),
             name: entry.record.name.trim().to_owned(),
@@ -1657,6 +1814,12 @@ fn collect_managed_instances(
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(startup) = self.startup.take() {
+            logging::info(&format!(
+                "gui startup: first frame after {} ms",
+                startup.elapsed().as_millis()
+            ));
+        }
         let ctx = ui.ctx().clone();
         self.drain_messages(&ctx);
         self.sync_background(&ctx);
@@ -1669,60 +1832,119 @@ impl App {
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::Log(line) => self.log.push(line),
-                Message::TaskDone(task) => match task {
-                    Task::Login => {
-                        self.logging_in = false;
-                        self.reload_accounts();
-                    }
-                    Task::Launch => self.launching = false,
-                },
-                Message::TaskEvent(event) => self.handle_task_event(event),
-                Message::ModpackProgress(line) => self.modpack_progress = Some(line),
-                Message::ModProgress(line) => self.mod_progress = Some(line),
-                Message::ModpackDone {
-                    dir,
-                    result,
-                    instance: target,
-                } => self.handle_modpack_done(dir, result, target),
-                Message::DirPicked { target, path } => self.handle_dir_picked(target, path),
-                Message::Region(region) => self.region = region,
-                Message::OfflineAdded { name, result } => self.handle_offline_added(name, result),
-                Message::ServerProgress(line) => self.server_progress = Some(line),
-                Message::ServerInstalled(result) => self.handle_server_installed(result),
-                Message::ServerLine(line) => {
-                    if self.server_console.len() >= 800 {
-                        self.server_console.remove(0);
-                    }
-                    self.server_console.push(line);
+                Message::TaskDone(_)
+                | Message::TaskEvent(_)
+                | Message::ModpackProgress(_)
+                | Message::ModpackDone { .. }
+                | Message::Versions(_)
+                | Message::LoaderVersions { .. }
+                | Message::JavaVersions(_) => self.dispatch_task(message),
+                Message::ModProgress(_)
+                | Message::ModSearch { .. }
+                | Message::ModInstalled { .. }
+                | Message::ModUpdates { .. } => self.dispatch_content(ctx, message),
+                Message::ServerProgress(_)
+                | Message::ServerInstalled(_)
+                | Message::ServerLine(_) => {
+                    self.dispatch_server(message)
                 }
-                Message::MapRendered { seq, result } => self.apply_map_render(ctx, seq, result),
-                #[cfg(feature = "self-update")]
-                Message::UpdateChecked(result) => self.handle_update_checked(result),
-                #[cfg(feature = "self-update")]
-                Message::UpdateInstalled(result) => self.handle_update_installed(result),
-                Message::Versions(result) => self.handle_versions_loaded(result),
-                Message::LoaderVersions { key, result } => self.handle_loader_versions(key, result),
-                Message::ModSearch { page, result } => self.handle_mod_search(ctx, page, result),
-                Message::ModInstalled {
-                    dir,
-                    game_version,
-                    loader,
-                    kind,
-                    result,
-                } => self.handle_mod_installed(dir, game_version, loader, kind, result),
-                Message::JavaVersions(runtimes) => {
-                    self.java_versions = runtimes;
-                    self.java_scanning = false;
-                    self.persist_java();
+                Message::DirPicked { .. } | Message::Region(_) | Message::OfflineAdded { .. } => {
+                    self.dispatch_account(message)
                 }
-                Message::ModUpdates { dir, updates } => self.handle_mod_updates(dir, updates),
+                Message::Log(_) | Message::MapRendered { .. } => self.dispatch_misc(ctx, message),
+                #[cfg(feature = "self-update")]
+                Message::UpdateChecked(_) | Message::UpdateInstalled(_) => {
+                    self.dispatch_misc(ctx, message)
+                }
             }
         }
 
         if !self.versions_requested {
             self.versions_requested = true;
             self.reload_versions(ctx);
+        }
+    }
+
+    /// 任务进度、整合包安装与版本列表类消息。
+    fn dispatch_task(&mut self, message: Message) {
+        match message {
+            Message::TaskDone(task) => match task {
+                Task::Login => {
+                    self.logging_in = false;
+                    self.reload_accounts();
+                }
+                Task::Launch => self.launching = false,
+            },
+            Message::TaskEvent(event) => self.handle_task_event(event),
+            Message::ModpackProgress(line) => self.modpack_progress = Some(line),
+            Message::ModpackDone {
+                dir,
+                result,
+                instance: target,
+            } => self.handle_modpack_done(dir, result, target),
+            Message::Versions(result) => self.handle_versions_loaded(result),
+            Message::LoaderVersions { key, result } => self.handle_loader_versions(key, result),
+            Message::JavaVersions(runtimes) => {
+                self.java_versions = runtimes;
+                self.java_scanning = false;
+                self.persist_java();
+            }
+            _ => unreachable!("message routed to the wrong dispatch group"),
+        }
+    }
+
+    /// 内容搜索、下载与更新类消息。
+    fn dispatch_content(&mut self, ctx: &egui::Context, message: Message) {
+        match message {
+            Message::ModProgress(line) => self.mod_progress = Some(line),
+            Message::ModSearch { page, result } => self.handle_mod_search(ctx, page, result),
+            Message::ModInstalled {
+                dir,
+                game_version,
+                loader,
+                kind,
+                result,
+            } => self.handle_mod_installed(dir, game_version, loader, kind, result),
+            Message::ModUpdates { dir, updates } => self.handle_mod_updates(dir, updates),
+            _ => unreachable!("message routed to the wrong dispatch group"),
+        }
+    }
+
+    /// 服务端安装与运行输出类消息。
+    fn dispatch_server(&mut self, message: Message) {
+        match message {
+            Message::ServerProgress(line) => self.server_progress = Some(line),
+            Message::ServerInstalled(result) => self.handle_server_installed(result),
+            Message::ServerLine(line) => {
+                if self.server_console.len() >= 800 {
+                    self.server_console.remove(0);
+                }
+                self.server_console.push(line);
+            }
+            _ => unreachable!("message routed to the wrong dispatch group"),
+        }
+    }
+
+    /// 账号、目录选择与地区检测类消息。
+    fn dispatch_account(&mut self, message: Message) {
+        match message {
+            Message::DirPicked { target, path } => self.handle_dir_picked(target, path),
+            Message::Region(region) => self.region = region,
+            Message::OfflineAdded { name, result } => self.handle_offline_added(name, result),
+            _ => unreachable!("message routed to the wrong dispatch group"),
+        }
+    }
+
+    /// 日志、地图渲染与启动器自更新等其余消息。
+    fn dispatch_misc(&mut self, ctx: &egui::Context, message: Message) {
+        match message {
+            Message::Log(line) => self.log.push(line),
+            Message::MapRendered { seq, result } => self.apply_map_render(ctx, seq, result),
+            #[cfg(feature = "self-update")]
+            Message::UpdateChecked(result) => self.handle_update_checked(result),
+            #[cfg(feature = "self-update")]
+            Message::UpdateInstalled(result) => self.handle_update_installed(result),
+            _ => unreachable!("message routed to the wrong dispatch group"),
         }
     }
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread;
 
 use super::{ServerDef, ServerError};
+use crate::core::logging;
 
 /// 已启动的服务端进程。
 pub struct ServerHandle {
@@ -30,6 +31,16 @@ impl ServerHandle {
             )));
         }
         let java = def.java_executable();
+        logging::info(&format!(
+            "server starting: name='{}', version={}, loader={}, port={}, java={}, memory={}, dir={}",
+            def.name,
+            def.minecraft_version,
+            def.loader.label(),
+            def.port,
+            java.display(),
+            def.memory_mb,
+            def.dir.display()
+        ));
         let mut command = build_command(def, &java);
         apply_java_env(&mut command, &java);
         let mut child = command
@@ -38,6 +49,11 @@ impl ServerHandle {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        logging::info(&format!(
+            "server process started: pid={}, dir={}",
+            child.id(),
+            def.dir.display()
+        ));
         let stdin = child.stdin.take();
         let on_line = Arc::new(on_line);
         if let Some(stdout) = child.stdout.take() {
@@ -66,15 +82,21 @@ impl ServerHandle {
 
     /// 发送 `stop`，让服务端保存存档后正常退出。
     pub fn stop(&mut self) -> Result<(), ServerError> {
+        logging::info("server stop requested");
         self.send("stop")
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ServerError> {
-        Ok(self.child.try_wait()?)
+        let status = self.child.try_wait()?;
+        if let Some(status) = &status {
+            logging::info(&format!("server process exited with {status}"));
+        }
+        Ok(status)
     }
 
     pub fn kill(&mut self) -> Result<(), ServerError> {
         self.child.kill()?;
+        logging::info("server process killed");
         Ok(())
     }
 
@@ -118,8 +140,17 @@ fn apply_java_env(command: &mut Command, java: &std::path::Path) {
     let current = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![parent.to_path_buf()];
     paths.extend(std::env::split_paths(&current));
-    if let Ok(joined) = std::env::join_paths(paths) {
-        command.env("PATH", joined);
+    match std::env::join_paths(paths) {
+        Ok(joined) => {
+            command.env("PATH", joined);
+        }
+        Err(error) => {
+            // PATH 拼接失败时保持原环境，服务端仍可能通过启动脚本里的 java 启动。
+            logging::error(
+                "server",
+                &format!("failed to prepend java directory to PATH: {error}"),
+            );
+        }
     }
 }
 

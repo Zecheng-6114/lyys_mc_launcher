@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::config;
+use super::logging;
 
 const SERVERS_FILE: &str = "servers.json";
 const DEFAULT_PORT: u16 = 25565;
@@ -167,10 +168,22 @@ pub fn find<'a>(servers: &'a [ServerDef], key: &str) -> Option<&'a ServerDef> {
 /// 新增服务端；同一目录只允许一个实例。
 pub fn add(servers: &mut Vec<ServerDef>, def: ServerDef) -> Result<(), ServerError> {
     if servers.iter().any(|server| server.dir == def.dir) {
+        logging::error(
+            "server",
+            &format!("cannot add server {}: directory already in use {}", def.name, def.dir.display()),
+        );
         return Err(ServerError::Duplicate(def.dir.display().to_string()));
     }
     servers.push(def.clone());
     save(servers)?;
+    logging::info(&format!(
+        "server added: name='{}', version={}, loader={}, port={}, dir={}",
+        def.name,
+        def.minecraft_version,
+        def.loader.label(),
+        def.port,
+        def.dir.display()
+    ));
     Ok(())
 }
 
@@ -186,6 +199,11 @@ pub fn remove(servers: &mut Vec<ServerDef>, key: &str) -> Result<Option<ServerDe
     };
     let removed = servers.remove(index);
     save(servers)?;
+    logging::info(&format!(
+        "server removed: name='{}', dir={}",
+        removed.name,
+        removed.dir.display()
+    ));
     Ok(Some(removed))
 }
 

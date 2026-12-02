@@ -284,6 +284,11 @@ pub async fn install_file(
 
     let (files, excluded) = select_pack_files(&manifest, &game_dir, options.with_optional)?;
     let total = files.len();
+    logging::info(&format!(
+        "modpack files selected: download={total}, excluded={}, game_dir={}",
+        excluded.len(),
+        game_dir.display()
+    ));
     let download_started = Instant::now();
     download_files(&files, reporter.clone()).await?;
     timings.download = download_started.elapsed();
@@ -291,6 +296,10 @@ pub async fn install_file(
     let (overrides, overrides_time) =
         apply_overrides(path, &detected, &manifest, &game_dir, &reporter).await?;
     timings.overrides = overrides_time;
+    logging::info(&format!(
+        "modpack overrides applied: files={overrides}, game_dir={}",
+        game_dir.display()
+    ));
 
     copy_entry(
         path,
@@ -299,6 +308,11 @@ pub async fn install_file(
     )?;
     write_record(&game_dir, &manifest, path, &excluded)?;
 
+    logging::info(&format!(
+        "modpack install finished: version_id={version_id}, files={total}, overrides={overrides}, excluded={}, game_dir={}",
+        excluded.len(),
+        game_dir.display()
+    ));
     Ok(InstallReport {
         version_id,
         game_dir,
@@ -321,6 +335,13 @@ async fn install_base_versions(
     let game_version = manifest.game_version.trim().to_owned();
     let loader = manifest.loader.clone();
     let mirror = options.mirror.trim().to_owned();
+    logging::info(&format!(
+        "modpack base install started: game_version={game_version}, loader={}, mirror='{mirror}'",
+        loader
+            .as_ref()
+            .map(describe_loader)
+            .unwrap_or_else(|| "vanilla".to_owned())
+    ));
     let report = reporter.clone();
     let (version_id, minecraft_time, loader_time) = tokio::task::spawn_blocking(move || {
         let mut progress = |progress: install::InstallProgress| {
@@ -354,6 +375,7 @@ async fn install_base_versions(
         Ok((installed.version_id, minecraft_time, loader_started.elapsed()))
     })
     .await??;
+    logging::info(&format!("modpack base install finished: version_id={version_id}"));
     Ok((version_id, minecraft_time, loader_time))
 }
 
@@ -429,7 +451,11 @@ where
         attempt += 1;
         match install() {
             Ok(result) => return Ok(result),
-            Err(mc_launcher_core::LauncherError::Network { .. }) if attempt < 3 => {
+            Err(error @ mc_launcher_core::LauncherError::Network { .. }) if attempt < 3 => {
+                logging::error(
+                    "modpack",
+                    &format!("base install attempt {attempt} failed, retrying: {error}"),
+                );
                 std::thread::sleep(Duration::from_secs(3));
             }
             Err(error) => return Err(error.into()),
@@ -444,9 +470,20 @@ pub fn detect(path: &Path) -> Result<Detected, ModpackError> {
     let name_set: HashSet<&str> = names.iter().map(String::as_str).collect();
     for prefix in candidate_prefixes(&names) {
         if let Some(detected) = detect_manifest(&mut archive, &name_set, prefix) {
+            logging::info(&format!(
+                "modpack detected: provider={}, manifest={}, prefix='{}', file={}",
+                detected.provider.name(),
+                detected.manifest_name,
+                detected.prefix,
+                path.display()
+            ));
             return Ok(detected);
         }
     }
+    logging::error(
+        "modpack",
+        &format!("unsupported modpack archive: {}", path.display()),
+    );
     Err(ModpackError::Parse(
         t("modpack.error.unsupported").to_owned(),
     ))
@@ -528,6 +565,20 @@ async fn load_manifest(
     let metadata_started = Instant::now();
     let mut manifest = parse_manifest(&json, detected.provider).await?;
     manifest.manifest_name = detected.manifest_name.clone();
+    logging::info(&format!(
+        "modpack manifest parsed: provider={}, name='{}', version={}, game_version={}, loader={}, files={}, overrides={}",
+        manifest.provider.name(),
+        manifest.name,
+        manifest.version,
+        manifest.game_version,
+        manifest
+            .loader
+            .as_ref()
+            .map(describe_loader)
+            .unwrap_or_else(|| "vanilla".to_owned()),
+        manifest.files.len(),
+        manifest.overrides.len()
+    ));
     let timings = InstallTimings {
         manifest: manifest_time,
         metadata: metadata_started.elapsed(),
@@ -654,7 +705,13 @@ async fn download_files(
     if failures.is_empty() {
         return Ok(());
     }
-    Err(summarize_failures(failures, files.len()))
+    let failed = failures.len();
+    let error = summarize_failures(failures, files.len());
+    logging::error(
+        "modpack",
+        &format!("file download failed: {failed} of {} files", files.len()),
+    );
+    Err(error)
 }
 
 /// 统一任务 join 的两种失败（调度层 JoinError 与下载本身的错误），无失败时返回 None。
@@ -940,41 +997,70 @@ async fn stream_to_file(
     tracker: &Tracker,
 ) -> Result<(), FetchError> {
     let file = target.file;
-    let mut response = client
+    let mut response = send_download_request(client, url).await?;
+    check_status(url, response.status())?;
+    check_content_length(file, url, response.content_length())?;
+    if let Some(parent) = target.dest.parent() {
+        fs::create_dir_all(parent).map_err(|error| FetchError::Fatal(error.to_string()))?;
+    }
+
+    tracker.begin(&file.path);
+    if let Err(error) = write_stream(&mut response, part, file, tracker).await {
+        if fs::remove_file(part).is_err() {
+            // 下载失败后尽力删除不完整的临时文件，删除失败不影响错误返回。
+        }
+        return Err(error);
+    }
+    rename_part_into_place(part, target.dest, file)
+}
+
+/// 发起下载请求；网络层错误统一归为可重试。
+async fn send_download_request(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<reqwest::Response, FetchError> {
+    client
         .get(url)
         .send()
         .await
-        .map_err(|error| FetchError::Retry(format!("{url}: {error}")))?;
-    let status = response.status();
-    if !status.is_success() {
-        let message = format!("{url} returned {status}");
-        return Err(if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            FetchError::Retry(message)
-        } else {
-            FetchError::Fatal(message)
-        });
+        .map_err(|error| FetchError::Retry(format!("{url}: {error}")))
+}
+
+/// 服务端错误与 429 可重试，其余非 2xx 直接失败。
+fn check_status(url: &str, status: reqwest::StatusCode) -> Result<(), FetchError> {
+    if status.is_success() {
+        return Ok(());
     }
-    if let (Some(expected), Some(length)) = (file.size, response.content_length())
+    let message = format!("{url} returned {status}");
+    Err(if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        FetchError::Retry(message)
+    } else {
+        FetchError::Fatal(message)
+    })
+}
+
+/// 响应声明的长度与整合包记录不一致时重试，避免写完才发现内容不对。
+fn check_content_length(
+    file: &PackFile,
+    url: &str,
+    length: Option<u64>,
+) -> Result<(), FetchError> {
+    if let (Some(expected), Some(length)) = (file.size, length)
         && length != expected
     {
         return Err(FetchError::Retry(format!(
             "{url} reported {length} bytes, expected {expected}"
         )));
     }
-    if let Some(parent) = target.dest.parent() {
-        fs::create_dir_all(parent).map_err(|error| FetchError::Fatal(error.to_string()))?;
-    }
+    Ok(())
+}
 
-    tracker.begin(&file.path);
-    match write_stream(&mut response, part, file, tracker).await {
-        Ok(()) => {}
-        Err(error) => {
-            let _ = fs::remove_file(part);
-            return Err(error);
+/// 把临时文件原子改名到目标；改名失败时尽力清理临时文件。
+fn rename_part_into_place(part: &Path, dest: &Path, file: &PackFile) -> Result<(), FetchError> {
+    fs::rename(part, dest).map_err(|error| {
+        if fs::remove_file(part).is_err() {
+            // 改名失败后尽力删除临时文件，删除失败不影响错误返回。
         }
-    }
-    fs::rename(part, target.dest).map_err(|error| {
-        let _ = fs::remove_file(part);
         FetchError::Fatal(format!("failed to move {} into place: {error}", file.path))
     })
 }
