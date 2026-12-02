@@ -26,8 +26,6 @@ pub enum ServerError {
     Config(#[from] config::ConfigError),
     #[error(transparent)]
     Core(#[from] mc_launcher_core::LauncherError),
-    #[error("server not found: {0}")]
-    NotFound(String),
     #[error("this directory is already used by another server: {0}")]
     Duplicate(String),
     #[error("the server installer failed: {0}")]
