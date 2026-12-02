@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 存档地图：启动页新增「存档地图」区，可将当前实例的存档渲染为俯视地图直接在界面内查看；拖动平移、滚轮缩放，视口只渲染当前可见区域，拖拽时画面即时平移、松手后补全边缘。
+- 独立实例：新增实例记录格式（`instances/<实例 id>/instance.json`），每个实例拥有自己的游戏目录。安装实例或整合包成功后自动创建实例并选中，启动页、模组页与存档地图都按实例的游戏目录工作；独立实例始终使用自己的目录，版本隔离开关只作用于旧实例。旧的 `versions/<版本 id>` 实例继续按原有配置工作，不受影响。
+- 目录布局：设置页的每个 Minecraft 目录可选择新实例采用的布局——「版本隔离」沿用 `versions/<版本 id>`，「独立实例」使用 `instances/<实例 id>/.minecraft`；添加目录时可直接选择，未设置时默认版本隔离，旧配置文件可直接加载。
+- 设置页：独立实例可直接修改显示名、Java 路径与内存，改动即时写入实例文件（留空或 0 表示继承全局），Java 路径无效时给出提示；旧实例仍使用配置覆盖。
+- 命令行：新增 `instance` 命令：`instance list` 列出独立实例与未被覆盖的旧版本，`instance create <版本>` 为已安装版本补建实例（`--name`、`--minecraft-dir`），`instance remove <实例>` 删除实例——独立实例连同游戏目录一并删除，版本隔离的只删记录、保留版本文件。
+- 命令行：`install` 与 `modpack install` 成功后自动创建实例，`--name` 写入实例显示名，`modpack install` 新增 `--layout` 选择布局；`launch` 可直接用实例 id 或显示名启动独立实例，并使用实例自己的 Java 与内存配置；`list` 同时展示独立实例与旧版本；`config dir` 新增 `--layout`，`config show` 标出各目录布局；`config instance` 对独立实例把 Java 与内存写回实例文件，隔离开关不再适用于独立实例。
 
 ## [0.0.4-alpha] - 2026-12-02
 
