@@ -103,6 +103,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.separator();
                 self.launch_server_section(ui);
+                self.launch_map_section(ui);
             });
     }
 

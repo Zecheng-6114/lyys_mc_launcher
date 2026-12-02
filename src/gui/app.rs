@@ -84,6 +84,11 @@ pub(crate) enum Message {
     ServerInstalled(Result<ServerDef, String>),
     /// 服务端控制台输出的一行。
     ServerLine(String),
+    /// 存档地图的一次渲染结果；`seq` 用于丢弃过期的视口渲染。
+    MapRendered {
+        seq: u64,
+        result: Result<crate::core::worldmap::MapImage, String>,
+    },
     /// 自更新检查结果；`Some(release)` 表示发现了可用的新版本。
     #[cfg(feature = "self-update")]
     UpdateChecked(Result<Option<Release>, String>),
@@ -348,6 +353,31 @@ pub(crate) struct App {
     pub(crate) server_input: String,
     /// 已请求停止的时间，超时未退出则强制结束。
     pub(crate) server_stop_at: Option<std::time::Instant>,
+    // 存档地图
+    pub(crate) map_worlds: Vec<String>,
+    /// 上次扫描存档时对应的游戏目录，用于检测目录/实例切换后重新扫描。
+    pub(crate) map_worlds_dir: String,
+    pub(crate) map_world_index: Option<usize>,
+    /// 已打开的世界句柄；渲染线程通过 Arc 共享其区域缓存以避免重复解压。
+    pub(crate) map_world: Option<Arc<crate::core::worldmap::World>>,
+    /// 视口中心（世界方块坐标）。
+    pub(crate) map_center: (i32, i32),
+    /// 视口边长（世界方块数），缩放时改变。
+    pub(crate) map_size: u32,
+    pub(crate) map_texture: Option<egui::TextureHandle>,
+    pub(crate) map_rendering: bool,
+    /// 最近一次渲染请求序号，用于忽略过期结果。
+    pub(crate) map_seq: u64,
+    /// 渲染期间又收到平移/缩放请求，当前渲染完成后需再渲染一次。
+    pub(crate) map_pending: bool,
+    /// 拖拽期间纹理的临时平移量（屏幕像素）：只平移不重渲，松手时提交。
+    pub(crate) map_drag_offset: egui::Vec2,
+    /// 已提交进 map_center、但尚未反映到当前纹理的平移量。
+    /// 新纹理到达后从 map_drag_offset 中扣减，画面才不会回弹。
+    pub(crate) map_offset_base: egui::Vec2,
+    /// 当前纹理实际覆盖的方块边长（含过采样），绘制时换算 UV 用。
+    pub(crate) map_tex_blocks: u32,
+    pub(crate) map_error: Option<String>,
     pub(crate) logging_in: bool,
     pub(crate) log: Vec<String>,
     #[cfg(feature = "self-update")]
@@ -473,6 +503,20 @@ impl App {
             server_console: Vec::new(),
             server_input: String::new(),
             server_stop_at: None,
+            map_worlds: Vec::new(),
+            map_worlds_dir: String::new(),
+            map_world_index: None,
+            map_world: None,
+            map_center: (0, 0),
+            map_size: 512,
+            map_texture: None,
+            map_rendering: false,
+            map_seq: 0,
+            map_pending: false,
+            map_drag_offset: egui::Vec2::ZERO,
+            map_offset_base: egui::Vec2::ZERO,
+            map_tex_blocks: 0,
+            map_error: None,
             logging_in: false,
             log: Vec::new(),
             #[cfg(feature = "self-update")]
@@ -1100,6 +1144,7 @@ impl eframe::App for App {
                     }
                     self.server_console.push(line);
                 }
+                Message::MapRendered { seq, result } => self.apply_map_render(&ctx, seq, result),
                 #[cfg(feature = "self-update")]
                 Message::UpdateChecked(result) => {
                     self.update_state = match result {

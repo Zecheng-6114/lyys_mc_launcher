@@ -206,6 +206,17 @@
   "launch.scan": "掃描已安裝",
   "launch.select_first": "請先選擇一個已安裝的實例",
 
+  "map.empty": "該實例的存檔目錄中沒有找到世界",
+  "map.hint": "拖動平移，滾輪縮放 · 視野：{size}×{size} 方塊",
+  "map.none": "未選擇存檔",
+  "map.open": "檢視地圖",
+  "map.open_failed": "開啟世界失敗：{error}",
+  "map.render_failed": "渲染地圖失敗：{error}",
+  "map.rendering": "渲染中…",
+  "map.select": "選擇一個存檔並點擊「檢視地圖」",
+  "map.title": "存檔地圖",
+  "map.world": "存檔：",
+
   "modpack.error.file_not_found": "找不到整合包檔案",
   "modpack.error.no_version": "整合包沒有指定 Minecraft 版本",
   "modpack.error.unsupported": "這個壓縮檔不是支援的整合包格式",

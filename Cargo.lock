@@ -888,6 +888,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "conic-worldmap"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0cb6e4afb590428fd8728cf2b39580eaa34e6933c2158038d0c30c707f5c442"
+dependencies = [
+ "flate2",
+ "lz4_flex",
+ "serde_json",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2507,6 +2518,7 @@ name = "lyys_mc_launcher"
 version = "0.0.4-alpha"
 dependencies = [
  "clap",
+ "conic-worldmap",
  "eframe",
  "egui_extras",
  "flate2",
@@ -2523,6 +2535,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
+dependencies = [
+ "twox-hash",
 ]
 
 [[package]]
@@ -4854,6 +4875,12 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "type-map"

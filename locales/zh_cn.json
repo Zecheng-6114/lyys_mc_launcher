@@ -206,6 +206,17 @@
   "launch.scan": "扫描已安装",
   "launch.select_first": "请先选择一个已安装的实例",
 
+  "map.empty": "该实例的存档目录中没有找到世界",
+  "map.hint": "拖动平移，滚轮缩放 · 视野：{size}×{size} 方块",
+  "map.none": "未选择存档",
+  "map.open": "查看地图",
+  "map.open_failed": "打开世界失败：{error}",
+  "map.render_failed": "渲染地图失败：{error}",
+  "map.rendering": "渲染中…",
+  "map.select": "选择一个存档并点击「查看地图」",
+  "map.title": "存档地图",
+  "map.world": "存档：",
+
   "modpack.error.file_not_found": "找不到整合包文件",
   "modpack.error.no_version": "整合包没有指定 Minecraft 版本",
   "modpack.error.unsupported": "这个压缩包不是受支持的整合包格式",

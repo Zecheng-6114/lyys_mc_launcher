@@ -206,6 +206,17 @@
   "launch.scan": "インストール済みを検索",
   "launch.select_first": "先にインストール済みインスタンスを選択してください",
 
+  "map.empty": "このインスタンスのセーブディレクトリにワールドが見つかりません",
+  "map.hint": "ドラッグで移動、スクロールで拡大 · 表示範囲：{size}×{size} ブロック",
+  "map.none": "セーブが選択されていません",
+  "map.open": "地図を表示",
+  "map.open_failed": "ワールドを開けませんでした：{error}",
+  "map.render_failed": "地図の描画に失敗しました：{error}",
+  "map.rendering": "描画中…",
+  "map.select": "セーブを選択して「地図を表示」をクリック",
+  "map.title": "セーブ地図",
+  "map.world": "セーブ：",
+
   "modpack.error.file_not_found": "Modpackファイルが見つかりません",
   "modpack.error.no_version": "ModpackにMinecraftのバージョンが指定されていません",
   "modpack.error.unsupported": "このアーカイブは対応しているModpack形式ではありません",

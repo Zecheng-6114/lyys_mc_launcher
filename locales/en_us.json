@@ -206,6 +206,17 @@
   "launch.scan": "Scan installed",
   "launch.select_first": "select an installed instance first",
 
+  "map.empty": "no worlds found in this instance's saves folder",
+  "map.hint": "Drag to pan, scroll to zoom · view: {size}×{size} blocks",
+  "map.none": "no save selected",
+  "map.open": "View map",
+  "map.open_failed": "failed to open world: {error}",
+  "map.render_failed": "failed to render map: {error}",
+  "map.rendering": "rendering…",
+  "map.select": "select a save and click View map",
+  "map.title": "World map",
+  "map.world": "Save:",
+
   "modpack.error.file_not_found": "modpack file not found",
   "modpack.error.no_version": "modpack has no Minecraft version",
   "modpack.error.unsupported": "this archive is not a supported modpack",

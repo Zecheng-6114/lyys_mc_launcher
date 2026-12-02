@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- 存档地图：启动页新增「存档地图」区，可将当前实例的存档渲染为俯视地图直接在界面内查看；拖动平移、滚轮缩放，视口只渲染当前可见区域，拖拽时画面即时平移、松手后补全边缘。
+
 ## [0.0.4-alpha] - 2026-12-02
 
 ### Added

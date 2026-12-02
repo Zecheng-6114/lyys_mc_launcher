@@ -12,6 +12,8 @@ self-update = ["dep:flate2", "dep:tar"]
 
 [dependencies]
 clap = { version = "4.6.9", features = ["derive"] }
+# 存档地图渲染：纯 Rust，只依赖 serde_json/flate2/lz4_flex，无 C 依赖
+conic-worldmap = "0.1.1"
 eframe = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["image", "http", "file"] }
 # egui_extras 的图片加载器不启用解码格式，这里通过 feature 合并打开 PNG/JPEG/WebP
