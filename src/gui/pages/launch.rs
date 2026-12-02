@@ -34,10 +34,10 @@ impl App {
                         .max_height(160.0)
                         .show(ui, |ui| {
                             for instance in &self.installed {
-                                let display = if instance.name.is_empty() {
-                                    instance.id.clone()
+                                let display = if instance.managed {
+                                    format!("{}  ({})", instance.selection_label(), instance.version_id)
                                 } else {
-                                    format!("{}  ({})", instance.name, instance.id)
+                                    instance.selection_label()
                                 };
                                 let label = match instance.loader {
                                     Some(tag) => format!("{display}  · {tag}"),
@@ -108,18 +108,19 @@ impl App {
     }
 
     pub(crate) fn start_launch(&mut self, ctx: &egui::Context) {
-        let version = self.launch_version.trim().to_owned();
-        if version.is_empty() {
-            self.log
-                .push(t("launch.select_first").to_owned());
+        let key = self.launch_version.trim().to_owned();
+        let Some(entry) = self.instance_entry(&key).cloned() else {
+            self.log.push(t("launch.select_first").to_owned());
             return;
-        }
+        };
         self.launching = true;
         let dir = self.minecraft_dir();
-        let java = self.effective_java(&version);
+        let version = entry.version_id.clone();
+        let game_dir = entry.record.as_ref().map(|record| record.game_dir.clone());
+        let java = self.effective_java(&key);
         let java_candidates = self.java_candidates();
-        let isolate = self.effective_isolate(&version);
-        let memory_mb = self.effective_memory(&version);
+        let isolate = if entry.managed { false } else { self.effective_isolate(&key) };
+        let memory_mb = self.effective_memory(&key);
         let auth = Arc::clone(&self.auth);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -128,6 +129,7 @@ impl App {
                 &auth,
                 &dir,
                 &version,
+                game_dir.as_deref(),
                 java.as_deref(),
                 &java_candidates,
                 isolate,
@@ -155,6 +157,7 @@ async fn launch_task(
     auth: &Auth,
     minecraft_dir: &Path,
     version: &str,
+    game_dir: Option<&Path>,
     java: Option<&Path>,
     java_candidates: &[String],
     isolate: bool,
@@ -177,6 +180,7 @@ async fn launch_task(
         spawn_game(
             minecraft_dir,
             version,
+            game_dir,
             LaunchAccount::Offline(&session.profile),
             java,
             java_candidates,
@@ -194,6 +198,7 @@ async fn launch_task(
         spawn_game(
             minecraft_dir,
             version,
+            game_dir,
             LaunchAccount::Microsoft(&token),
             java,
             java_candidates,
@@ -206,6 +211,7 @@ async fn launch_task(
 fn spawn_game(
     minecraft_dir: &Path,
     version: &str,
+    game_dir: Option<&Path>,
     account: LaunchAccount<'_>,
     java: Option<&Path>,
     java_candidates: &[String],
@@ -218,7 +224,7 @@ fn spawn_game(
         account,
         java,
         java_candidates,
-        game_dir: None,
+        game_dir,
         isolated: isolate,
         memory_mb,
     })

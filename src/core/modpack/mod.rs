@@ -21,7 +21,6 @@ use thiserror::Error;
 
 use mc_launcher_core::loader::common::{LoaderSpec, LoaderVersion};
 
-use super::config::LauncherConfig;
 use super::install;
 use super::i18n::{t, tf};
 
@@ -233,6 +232,8 @@ pub struct InstallOptions<'a> {
     /// 游戏本体与加载器的下载镜像；为空时使用官方源。
     pub mirror: &'a str,
     pub with_optional: bool,
+    /// 独立实例的游戏目录；为空时沿用旧版 versions/<version_id> 隔离目录。
+    pub game_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +308,10 @@ pub async fn install_file(
     timings.minecraft = minecraft_time;
     timings.loader = loader_time;
 
-    let game_dir = options.minecraft_dir.join("versions").join(&version_id);
+    let game_dir = options
+        .game_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| options.minecraft_dir.join("versions").join(&version_id));
     fs::create_dir_all(&game_dir)?;
 
     let mut files = Vec::new();
@@ -1048,24 +1052,6 @@ fn write_record(
         .map_err(|error| ModpackError::Parse(error.to_string()))?;
     fs::write(game_dir.join(".lyys_modpack.json"), bytes)?;
     Ok(())
-}
-
-/// 整合包的内容放在隔离的游戏目录里，安装后需要把这个版本标记为隔离实例。
-///
-/// 配置写回放在调用方（界面线程/CLI 进程）完成，避免后台安装线程写整份配置
-/// 时覆盖界面里尚未保存的设置。目录未登记时不做任何修改。
-pub fn isolate_instance(
-    config: &mut LauncherConfig,
-    minecraft_dir: &Path,
-    version_id: &str,
-) -> bool {
-    let Some(instances) = config.dir_instances_mut(minecraft_dir) else {
-        return false;
-    };
-    let entry = instances.entry(version_id.to_owned()).or_default();
-    entry.use_global = false;
-    entry.isolate = true;
-    true
 }
 
 #[cfg(test)]

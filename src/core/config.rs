@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::instance::InstanceLayout;
+
 const CONFIG_FILE: &str = "config.json";
 const DATA_DIR_ENV: &str = "LYYS_DATA_DIR";
 const DATA_DIR_NAME: &str = ".lyysml";
@@ -67,6 +69,13 @@ pub struct MinecraftDirConfig {
     pub path: String,
     #[serde(default)]
     pub instances: BTreeMap<String, InstanceConfig>,
+    /// 新实例的目录布局：版本隔离或独立实例；未设置时按版本隔离处理。
+    #[serde(default = "default_dir_layout")]
+    pub layout: InstanceLayout,
+}
+
+fn default_dir_layout() -> InstanceLayout {
+    InstanceLayout::Version
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -127,6 +136,7 @@ impl LauncherConfig {
                         legacy_path
                     },
                     instances: legacy_instances,
+                    layout: InstanceLayout::Version,
                 });
             }
         } else if !legacy_instances.is_empty() {
@@ -168,6 +178,7 @@ impl LauncherConfig {
         if dirs.is_empty() {
             dirs.push(MinecraftDirConfig {
                 path: DEFAULT_MINECRAFT_DIR.to_owned(),
+                layout: InstanceLayout::Version,
                 ..Default::default()
             });
         }
@@ -263,6 +274,7 @@ impl LauncherConfig {
                 self.minecraft_dirs.push(MinecraftDirConfig {
                     name: String::new(),
                     path: path.to_owned(),
+                    layout: InstanceLayout::Version,
                     ..Default::default()
                 });
                 self.minecraft_dirs.len() - 1
@@ -280,18 +292,32 @@ impl LauncherConfig {
         self.minecraft_dirs.push(MinecraftDirConfig {
             name: String::new(),
             path: path.to_owned(),
+            layout: InstanceLayout::Version,
             ..Default::default()
         });
     }
 
-    /// `path` 目录下的实例覆盖表；目录未登记时返回 `None`，不会隐式新增目录。
-    pub fn dir_instances_mut(
-        &mut self,
-        path: &Path,
-    ) -> Option<&mut BTreeMap<String, InstanceConfig>> {
+    /// 指定目录的布局；目录未登记时返回 None。
+    pub fn layout_for_dir(&self, path: &Path) -> Option<InstanceLayout> {
         let raw = path.to_string_lossy();
-        let index = self.dir_index(raw.trim())?;
-        Some(&mut self.minecraft_dirs[index].instances)
+        self.dir_index(raw.trim())
+            .and_then(|index| self.minecraft_dirs.get(index))
+            .map(|dir| dir.layout)
+    }
+
+    /// 当前目录新实例使用的布局；没有目录时按版本隔离处理。
+    pub fn active_layout(&self) -> InstanceLayout {
+        self.active_dir()
+            .map(|dir| dir.layout)
+            .unwrap_or(InstanceLayout::Version)
+    }
+
+    /// 添加或选中目录，并记录它使用的布局。
+    pub fn select_dir_with_layout(&mut self, path: &str, layout: InstanceLayout) {
+        self.select_dir(path);
+        if let Some(dir) = self.active_dir_mut() {
+            dir.layout = layout;
+        }
     }
 
     /// 当前目录下实例 `instance` 的显示名；未命名时返回空串。
@@ -300,16 +326,6 @@ impl LauncherConfig {
             .and_then(|dir| dir.instances.get(instance))
             .map(|entry| entry.name.trim())
             .unwrap_or("")
-    }
-
-    /// 为 `path` 目录下的实例记录显示名；目录未登记时返回 `false`。
-    pub fn set_instance_name(&mut self, path: &Path, version_id: &str, name: &str) -> bool {
-        let Some(instances) = self.dir_instances_mut(path) else {
-            return false;
-        };
-        let entry = instances.entry(version_id.to_owned()).or_default();
-        entry.name = name.trim().to_owned();
-        true
     }
 
     /// Version isolation that applies to `instance` in the active directory.

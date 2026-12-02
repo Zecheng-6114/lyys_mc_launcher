@@ -10,6 +10,7 @@ use mc_launcher_core::loader::common::LoaderSpec;
 
 use super::i18n::tf;
 use super::install::{self, InstallProgress};
+use super::instance::InstanceLayout;
 use super::logging;
 
 /// 单个安装任务的状态。
@@ -35,6 +36,8 @@ pub struct InstallRequest {
     pub dir: PathBuf,
     pub java: PathBuf,
     pub mirror: String,
+    /// 新实例的布局：独立实例或版本隔离。
+    pub layout: InstanceLayout,
 }
 
 /// 任务管理器记录的一次安装任务。

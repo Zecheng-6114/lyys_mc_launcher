@@ -149,15 +149,15 @@ impl App {
         }
     }
 
-    /// 当前选中实例对应的游戏目录：开启版本隔离时在 versions/<id> 下。
+    /// 当前选中实例对应的游戏目录：独立实例使用自己的目录，旧实例按隔离开关计算。
     fn map_game_dir(&self) -> PathBuf {
-        let base = self.minecraft_dir();
-        let version = self.launch_version.trim();
-        if !version.is_empty() && self.effective_isolate(version) {
-            base.join("versions").join(version)
-        } else {
-            base
+        let key = self.launch_version.trim();
+        if !key.is_empty() {
+            if let Some(dir) = self.instance_game_dir(key) {
+                return dir;
+            }
         }
+        self.minecraft_dir()
     }
 
     /// 重新扫描存档目录；目录变化后旧的世界句柄与画面作废。

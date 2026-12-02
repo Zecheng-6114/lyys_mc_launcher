@@ -2,6 +2,9 @@ use eframe::egui;
 
 use crate::core::config::{self, InstanceConfig};
 use crate::core::i18n::{self, Language, t, tf};
+use crate::core::instance;
+use crate::core::instance::InstanceLayout;
+use crate::core::logging;
 #[cfg(feature = "self-update")]
 use crate::gui::app::UpdateState;
 use crate::gui::app::{App, DirPickTarget};
@@ -149,7 +152,8 @@ impl App {
         let mut remove: Option<usize> = None;
         let mut browse: Option<usize> = None;
         let mut browse_new = false;
-        let mut add: Option<String> = None;
+        let mut add: Option<(String, InstanceLayout)> = None;
+        let mut layout_changed = false;
 
         ui.group(|ui| {
             ui.label(egui::RichText::new(t("settings.minecraft_dirs")).strong());
@@ -197,7 +201,37 @@ impl App {
                             .hint_text(t("settings.dir_path_hint"))
                             .desired_width(f32::INFINITY),
                     );
+                    ui.horizontal(|ui| {
+                        ui.label(t("settings.layout"));
+                        layout_changed |= ui
+                            .radio_value(
+                                &mut dir.layout,
+                                InstanceLayout::Version,
+                                t("settings.layout.version"),
+                            )
+                            .changed();
+                        layout_changed |= ui
+                            .radio_value(
+                                &mut dir.layout,
+                                InstanceLayout::Instance,
+                                t("settings.layout.instance"),
+                            )
+                            .changed();
+                    });
                 }
+                ui.horizontal(|ui| {
+                    ui.label(t("settings.layout"));
+                    ui.radio_value(
+                        &mut self.new_dir_layout,
+                        InstanceLayout::Version,
+                        t("settings.layout.version"),
+                    );
+                    ui.radio_value(
+                        &mut self.new_dir_layout,
+                        InstanceLayout::Instance,
+                        t("settings.layout.instance"),
+                    );
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_dir_path)
@@ -215,7 +249,7 @@ impl App {
                         )
                         .clicked()
                     {
-                        add = Some(self.new_dir_path.trim().to_owned());
+                        add = Some((self.new_dir_path.trim().to_owned(), self.new_dir_layout));
                     }
                 });
             });
@@ -259,13 +293,16 @@ impl App {
         if let Some(index) = remove {
             self.remove_dir(index);
         }
-        if let Some(path) = add {
-            self.use_dir(&path);
+        if let Some((path, layout)) = add {
+            self.use_dir_with_layout(&path, layout);
             self.new_dir_path.clear();
+        }
+        if layout_changed {
+            self.save_config();
         }
     }
 
-    /// 当前目录下的实例覆盖设置。
+    /// 当前目录下的实例设置：独立实例写 instance.json，旧实例写 config.json 覆盖。
     fn settings_instances_group(&mut self, ui: &mut egui::Ui) {
         let active_label = self
             .config
@@ -304,12 +341,102 @@ impl App {
             );
             return;
         }
+
+        let base = self.minecraft_dir();
+        let managed: Vec<(String, instance::Instance)> = self
+            .installed
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .record
+                    .clone()
+                    .map(|record| (entry.id.clone(), record))
+            })
+            .collect();
+        for (id, mut installed) in managed {
+            let mut changed = false;
+            ui.group(|ui| {
+                ui.label(
+                    egui::RichText::new(tf(
+                        "settings.instance_managed",
+                        &[("instance", installed.display_name())],
+                    ))
+                    .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(t("install.name"));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut installed.record.name)
+                                .id_salt(("instance_name", id.as_str()))
+                                .desired_width(180.0),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("settings.java_path"));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut installed.record.java_path)
+                                .id_salt(("instance_java", id.as_str()))
+                                .hint_text(t("settings.inherit_global")),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("settings.memory"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut installed.record.memory_mb)
+                                .range(0..=config::MAX_MEMORY_MB)
+                                .speed(64)
+                                .suffix(" MB"),
+                        )
+                        .changed();
+                    if installed.record.memory_mb == 0 {
+                        ui.label(
+                            egui::RichText::new(t("settings.inherit_global"))
+                                .weak()
+                                .small(),
+                        );
+                    }
+                });
+                let java_path = installed.record.java_path.trim();
+                if !java_path.is_empty() && !std::path::Path::new(java_path).is_file() {
+                    ui.colored_label(ui.visuals().error_fg_color, t("settings.java_invalid"));
+                }
+            });
+            if changed {
+                match instance::save(&base, &installed.record) {
+                    Ok(saved) => {
+                        if let Some(entry) = self.installed.iter_mut().find(|entry| entry.id == id) {
+                            entry.name = saved.record.name.trim().to_owned();
+                            entry.record = Some(saved);
+                        }
+                    }
+                    Err(error) => {
+                        logging::error("instance", &error.to_string());
+                        self.config_status = Some(tf(
+                            "error.save_failed",
+                            &[("error", error.to_string().as_str())],
+                        ));
+                    }
+                }
+            }
+        }
+
         let global_isolate = self.isolate;
+        let legacy_ids: Vec<String> = self
+            .installed
+            .iter()
+            .filter(|entry| !entry.managed)
+            .map(|entry| entry.id.clone())
+            .collect();
         let Some(dir) = self.config.active_dir_mut() else {
             return;
         };
         let mut changed = false;
-        for id in ids {
+        for id in legacy_ids {
             let mut use_global = dir
                 .instances
                 .get(&id)

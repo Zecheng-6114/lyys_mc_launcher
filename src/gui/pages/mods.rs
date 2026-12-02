@@ -7,6 +7,7 @@ use eframe::egui;
 use mc_launcher_core::loader::LoaderKind;
 
 use crate::core::config;
+use crate::core::instance::{self, InstanceLayout};
 use crate::core::i18n::{t, tf};
 use crate::core::logging;
 use crate::core::modpack::{self, InstallOptions, PackProgress};
@@ -138,15 +139,20 @@ impl App {
                             )
                             .show_ui(ui, |ui| {
                                 for instance in &self.installed {
+                                    let name = if instance.managed {
+                                        format!("{}  ({})", instance.selection_label(), instance.version_id)
+                                    } else {
+                                        instance.selection_label()
+                                    };
                                     let label = match (instance.loader, &instance.game_version) {
                                         (Some(tag), Some(version)) => {
-                                            format!("{}  · {tag} {version}", instance.id)
+                                            format!("{name}  · {tag} {version}")
                                         }
-                                        (Some(tag), None) => format!("{}  · {tag}", instance.id),
+                                        (Some(tag), None) => format!("{name}  · {tag}"),
                                         (None, Some(version)) => {
-                                            format!("{}  · {version}", instance.id)
+                                            format!("{name}  · {version}")
                                         }
-                                        (None, None) => instance.id.clone(),
+                                        (None, None) => name,
                                     };
                                     if ui
                                         .selectable_label(
@@ -411,11 +417,12 @@ impl App {
 
     /// Game directory: `versions/<instance>` when version isolation is on.
     pub(crate) fn game_dir(&self) -> PathBuf {
-        let base = self.minecraft_dir();
-        match self.mods_target_instance() {
-            Some(instance) if self.mods_isolate() => base.join("versions").join(instance),
-            _ => base,
+        if let Some(key) = self.mods_target_instance() {
+            if let Some(dir) = self.instance_game_dir(key) {
+                return dir;
+            }
         }
+        self.minecraft_dir()
     }
 
     /// Directory that receives downloads of `kind`.
@@ -643,7 +650,20 @@ impl App {
             PathBuf::from(self.java_path.trim())
         };
         let with_optional = self.modpack_with_optional;
+        let layout = self.config.active_layout();
         let mirror = self.config.download_mirror.trim().to_owned();
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "modpack".to_owned());
+        let instance_id = instance::unique_id(&dir, &name);
+        let game_dir = (layout == InstanceLayout::Instance).then(|| {
+            dir.join("instances")
+                .join(&instance_id)
+                .join(instance::DEFAULT_GAME_DIR)
+        });
+        let target = Some((instance_id, name, layout));
         let tx = self.tx.clone();
         let progress_tx = tx.clone();
         let progress_ctx = ctx.clone();
@@ -655,6 +675,7 @@ impl App {
                 java: &java,
                 mirror: &mirror,
                 with_optional,
+                game_dir: game_dir.as_deref(),
             };
             let reporter = Arc::new(move |progress: PackProgress| {
                 let _ = progress_tx.send(Message::ModpackProgress(progress.describe()));
@@ -666,6 +687,7 @@ impl App {
             let _ = tx.send(Message::ModpackDone {
                 dir: done_dir,
                 result,
+                instance: target,
             });
             done_ctx.request_repaint();
         });
@@ -802,6 +824,16 @@ impl App {
                 })
                 .unwrap_or_else(|| PathBuf::from("java"));
             let loader = loader.unwrap_or_default();
+            let layout = self.config.active_layout();
+            let name = project.clone();
+            let instance_id = instance::unique_id(&minecraft_dir, &name);
+            let game_dir = (layout == InstanceLayout::Instance).then(|| {
+                minecraft_dir
+                    .join("instances")
+                    .join(&instance_id)
+                    .join(instance::DEFAULT_GAME_DIR)
+            });
+            let target = Some((instance_id, name, layout));
             let tx = self.tx.clone();
             let progress_tx = self.tx.clone();
             let ctx = ctx.clone();
@@ -823,6 +855,7 @@ impl App {
                     &minecraft_dir,
                     &java,
                     &mirror,
+                    game_dir.as_deref(),
                     &mut move |progress: modrinth::ContentProgress| {
                         let _ = archive_tx.send(Message::ModpackProgress(progress.describe()));
                         archive_ctx.request_repaint();
@@ -833,6 +866,7 @@ impl App {
                 let _ = tx.send(Message::ModpackDone {
                     dir: done_dir,
                     result: result.map_err(|error| error.to_string()),
+                    instance: target,
                 });
                 ctx.request_repaint();
             });
@@ -894,6 +928,7 @@ async fn install_modpack_from_modrinth(
     minecraft_dir: &Path,
     java: &Path,
     mirror: &str,
+    game_dir: Option<&Path>,
     archive_progress: &mut (dyn FnMut(modrinth::ContentProgress) + Send),
     reporter: Arc<dyn Fn(PackProgress) + Send + Sync>,
 ) -> Result<modpack::InstallReport, String> {
@@ -910,6 +945,7 @@ async fn install_modpack_from_modrinth(
         java,
         mirror,
         with_optional: false,
+        game_dir,
     };
     let result = modpack::install_file(&archive, &options, reporter).await;
     let _ = std::fs::remove_file(&archive);

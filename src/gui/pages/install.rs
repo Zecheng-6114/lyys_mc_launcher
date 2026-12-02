@@ -256,6 +256,7 @@ impl App {
             dir: self.minecraft_dir(),
             java,
             mirror: self.config.download_mirror.trim().to_owned(),
+            layout: self.config.active_layout(),
         };
         if self.tasks.submit(request) {
             self.tasks.dispatch();
