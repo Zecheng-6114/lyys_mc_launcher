@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- 服务端：安装页新增「服务端」分区，可安装原版、Fabric、Quilt、Forge 与 NeoForge 服务端；支持自定义名称、目录（留空时放在数据目录 `servers` 下）、加载器版本（留空取最新）、内存与端口，并可勾选同意 EULA。安装时显示各阶段进度，完成后自动生成 `eula.txt`、`server.properties` 与 `start.bat` / `start.sh` 启动脚本，已有的用户文件不会被覆盖；下载同样遵循设置页的镜像配置。
+- 服务端：启动页新增服务端管理区，列出已登记的服务端并标记运行状态，可查看版本、加载器、Java、内存、端口与目录；一键启动后界面内实时显示控制台输出，可直接发送游戏命令；停止时向服务端发送 `stop` 正常关闭，超时未退出则强制结束。服务端列表保存在数据目录的 `servers.json`，与客户端实例互不影响，同一目录只允许登记一个服务端。
+- 命令行：新增 `server` 命令：`server install <版本>` 安装服务端（`--loader`、`--loader-version`、`--name`、`--dir`、`--memory`、`--port`、`--java`、`--accept-eula`），`server list` 查看已登记的服务端，`server remove` 仅移除记录、保留文件，`server start` 启动服务端并接管控制台，在终端输入的命令直接发送到服务端。
+
 ## [0.0.3-alpha] - 2026-11-29
 
 ### Fixed
