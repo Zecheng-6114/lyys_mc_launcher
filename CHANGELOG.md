@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 命令行：新增 `instance` 命令：`instance list` 列出独立实例与未被覆盖的旧版本，`instance create <版本>` 为已安装版本补建实例（`--name`、`--minecraft-dir`），`instance remove <实例>` 删除实例——独立实例连同游戏目录一并删除，版本隔离的只删记录、保留版本文件。
 - 命令行：`install` 与 `modpack install` 成功后自动创建实例，`--name` 写入实例显示名，`modpack install` 新增 `--layout` 选择布局；`launch` 可直接用实例 id 或显示名启动独立实例，并使用实例自己的 Java 与内存配置；`list` 同时展示独立实例与旧版本；`config dir` 新增 `--layout`，`config show` 标出各目录布局；`config instance` 对独立实例把 Java 与内存写回实例文件，隔离开关不再适用于独立实例。
 
+### Changed
+
+- 代码结构：拆分安装、整合包、启动、模组、设置、服务端与存档地图页面以及命令行中的超长函数，把重复的实例创建、Java 选择、错误提示与下载写入逻辑合并为公共部分；界面交互与命令输出保持不变。
+
 ## [0.0.4-alpha] - 2026-12-02
 
 ### Added
