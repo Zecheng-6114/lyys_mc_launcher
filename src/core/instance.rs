@@ -134,7 +134,10 @@ pub fn scan(minecraft_dir: &Path) -> ScanResult {
     let mut warnings = Vec::new();
     let dir = instances_dir(minecraft_dir);
     let Ok(entries) = fs::read_dir(&dir) else {
-        return ScanResult { instances, warnings };
+        return ScanResult {
+            instances,
+            warnings,
+        };
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -142,7 +145,10 @@ pub fn scan(minecraft_dir: &Path) -> ScanResult {
             continue;
         }
         let Some(id) = path.file_name().and_then(|name| name.to_str()) else {
-            warnings.push(format!("{}: non-UTF-8 instance directory name", path.display()));
+            warnings.push(format!(
+                "{}: non-UTF-8 instance directory name",
+                path.display()
+            ));
             continue;
         };
         match load(minecraft_dir, id) {
@@ -164,7 +170,10 @@ pub fn scan(minecraft_dir: &Path) -> ScanResult {
             .cmp(&right.display_name().to_lowercase())
             .then_with(|| left.id().cmp(right.id()))
     });
-    ScanResult { instances, warnings }
+    ScanResult {
+        instances,
+        warnings,
+    }
 }
 
 pub fn load(minecraft_dir: &Path, id: &str) -> Result<Instance, InstanceError> {
@@ -216,7 +225,10 @@ pub fn create(
     // 整合包会先把游戏文件写进实例目录，这里允许目录已经存在，只补 instance.json。
     let created_dir = !dir.exists();
     fs::create_dir_all(&dir)?;
-    if record.layout == InstanceLayout::Instance && make_game_dir && is_relative_game_dir(&record.game_dir) {
+    if record.layout == InstanceLayout::Instance
+        && make_game_dir
+        && is_relative_game_dir(&record.game_dir)
+    {
         let game_dir = resolve_game_dir(&dir, &record.game_dir)?;
         fs::create_dir_all(&game_dir)?;
     }
@@ -277,15 +289,15 @@ pub fn remove(minecraft_dir: &Path, id: &str) -> Result<(), InstanceError> {
     if !dir.is_dir() {
         logging::error(
             "instance",
-            &format!("cannot remove instance {id}: directory {} not found", dir.display()),
+            &format!(
+                "cannot remove instance {id}: directory {} not found",
+                dir.display()
+            ),
         );
         return Err(InstanceError::NotFound(id.to_owned()));
     }
     fs::remove_dir_all(&dir)?;
-    logging::info(&format!(
-        "instance removed: id={id} dir={}",
-        dir.display()
-    ));
+    logging::info(&format!("instance removed: id={id} dir={}", dir.display()));
     Ok(())
 }
 
@@ -312,7 +324,11 @@ pub fn find(minecraft_dir: &Path, query: &str) -> Option<Instance> {
 /// 非 ASCII 名称无法稳定地转成路径，退回 instance 加序号；显示名保留原文。
 pub fn unique_id(minecraft_dir: &Path, name: &str) -> String {
     let base = slug(name);
-    let base = if base.is_empty() { "instance".to_owned() } else { base };
+    let base = if base.is_empty() {
+        "instance".to_owned()
+    } else {
+        base
+    };
     let root = instances_dir(minecraft_dir);
     let mut candidate = base.clone();
     let mut index = 2_u32;
@@ -360,7 +376,10 @@ fn resolve_game_dir(instance_dir: &Path, game_dir: &str) -> Result<PathBuf, Inst
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
-    if path.components().any(|component| matches!(component, Component::ParentDir)) {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
         return Err(InstanceError::InvalidPath(game_dir.to_owned()));
     }
     Ok(instance_dir.join(path))
@@ -478,19 +497,18 @@ mod tests {
         .unwrap();
         assert_eq!(created.record.layout, InstanceLayout::Version);
         assert_eq!(created.game_dir, version_dir);
-        assert!(!instance_dir(&root, created.id())
-            .join(DEFAULT_GAME_DIR)
-            .exists());
+        assert!(
+            !instance_dir(&root, created.id())
+                .join(DEFAULT_GAME_DIR)
+                .exists()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn creates_native_instance_with_minecraft_dir() {
-        let root = std::env::temp_dir().join(format!(
-            "lyys-instance-{}-{}",
-            stamp(),
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("lyys-instance-{}-{}", stamp(), std::process::id()));
         let version_dir = root.join("versions").join("1.20.1");
         fs::create_dir_all(&version_dir).unwrap();
         fs::write(version_dir.join("1.20.1.json"), "{}").unwrap();

@@ -97,12 +97,14 @@ pub fn launch(request: LaunchRequest<'_>) -> Result<Child, LaunchError> {
                 // 配置的 Java 能运行该版本，尊重用户选择
                 Some(actual) if java::compatible(required, actual) => Some(java.to_path_buf()),
                 // 配置的 Java 与版本要求不兼容（例如用 Java 27 启动 1.12.2）时自动换成本机匹配的 Java
-                Some(actual) => match java::select(&minecraft_dir, required, request.java_candidates) {
-                    Some(runtime) => Some(runtime.executable),
-                    None => {
-                        return Err(LaunchError::JavaMismatch { required, actual });
+                Some(actual) => {
+                    match java::select(&minecraft_dir, required, request.java_candidates) {
+                        Some(runtime) => Some(runtime.executable),
+                        None => {
+                            return Err(LaunchError::JavaMismatch { required, actual });
+                        }
                     }
-                },
+                }
                 None => Some(java.to_path_buf()),
             }
         }
@@ -111,10 +113,12 @@ pub fn launch(request: LaunchRequest<'_>) -> Result<Child, LaunchError> {
             Some(java.to_path_buf())
         }
         // 未指定 Java 时按版本 JSON 的要求挑选，缺失时直接说明而不是带着错误的 Java 启动
-        (None, Some(required)) => match java::select(&minecraft_dir, required, request.java_candidates) {
-            Some(runtime) => Some(runtime.executable),
-            None => return Err(LaunchError::JavaMissing { required }),
-        },
+        (None, Some(required)) => {
+            match java::select(&minecraft_dir, required, request.java_candidates) {
+                Some(runtime) => Some(runtime.executable),
+                None => return Err(LaunchError::JavaMissing { required }),
+            }
+        }
         // 版本 JSON 没有 javaVersion 信息时保留原有行为，交给 PATH 上的 java
         (None, None) => None,
     };
@@ -158,12 +162,15 @@ fn apply_display_environment(command: &mut Command) {
 }
 
 fn ensure_java_available(java: &Path) -> Result<(), LaunchError> {
-    let output = Command::new(java).arg("-version").output().map_err(|error| {
-        LaunchError::Java(format!(
-            "cannot run Java executable `{}`: {error}",
-            java.display()
-        ))
-    })?;
+    let output = Command::new(java)
+        .arg("-version")
+        .output()
+        .map_err(|error| {
+            LaunchError::Java(format!(
+                "cannot run Java executable `{}`: {error}",
+                java.display()
+            ))
+        })?;
     if output.status.success() {
         Ok(())
     } else {
@@ -183,9 +190,7 @@ fn game_directory(
         return std::path::absolute(dir).map_err(LaunchError::Absolute);
     }
     if request.isolated {
-        return Ok(minecraft_dir
-            .join("versions")
-            .join(request.version_id));
+        return Ok(minecraft_dir.join("versions").join(request.version_id));
     }
     // 原版启动器把游戏目录固定在 .minecraft 根目录，存档与资源跨版本共享
     Ok(minecraft_dir.to_path_buf())

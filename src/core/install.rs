@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use mc_launcher_core::compatibility::{CompatibilityPolicy, apply_compatibility};
 use mc_launcher_core::core::version::VersionJson;
+use mc_launcher_core::install::InstallResult;
 use mc_launcher_core::install::assets::{
     AssetIndexJson, asset_index_path, plan_asset_index_download,
     plan_asset_object_downloads_from_index,
@@ -16,11 +17,10 @@ use mc_launcher_core::install::loader::{
 };
 use mc_launcher_core::install::natives::extract_natives_for_platform;
 use mc_launcher_core::install::vanilla::plan_vanilla_downloads_for_platform;
-use mc_launcher_core::install::InstallResult;
+use mc_launcher_core::io::hash::sha1_file;
 use mc_launcher_core::launcher::Launcher;
 use mc_launcher_core::loader::common::{LoaderSpec, LoaderVersion};
 use mc_launcher_core::loader::{LoaderKind, fabric, forge, neoforge, quilt};
-use mc_launcher_core::io::hash::sha1_file;
 use mc_launcher_core::net::download::{Checksum, DownloadPlan, DownloadTask, should_skip_existing};
 use mc_launcher_core::net::http;
 use mc_launcher_core::platform::Platform;
@@ -63,10 +63,7 @@ impl Drop for PathGuard {
                 // Drop 无法把错误向上传播，只能记入日志。
                 logging::error(
                     "install",
-                    &format!(
-                        "path lock poisoned while releasing {}",
-                        self.path.display()
-                    ),
+                    &format!("path lock poisoned while releasing {}", self.path.display()),
                 );
                 poisoned.into_inner()
             }
@@ -87,8 +84,8 @@ fn path_lock(path: &Path) -> Result<PathGuard, mc_launcher_core::LauncherError> 
     })
 }
 
-fn loader_installer_lock(
-) -> Result<std::sync::MutexGuard<'static, ()>, mc_launcher_core::LauncherError> {
+fn loader_installer_lock()
+-> Result<std::sync::MutexGuard<'static, ()>, mc_launcher_core::LauncherError> {
     LOADER_INSTALLER_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -288,10 +285,7 @@ pub fn store_loader_versions(kind: LoaderKind, minecraft_version: &str, versions
     }
     let mut cache: BTreeMap<String, Vec<String>> =
         read_cache(LOADER_VERSIONS_CACHE).unwrap_or_default();
-    cache.insert(
-        loader_cache_key(kind, minecraft_version),
-        versions.to_vec(),
-    );
+    cache.insert(loader_cache_key(kind, minecraft_version), versions.to_vec());
     write_cache(LOADER_VERSIONS_CACHE, &cache);
 }
 
@@ -317,18 +311,27 @@ fn write_cache<T: Serialize + ?Sized>(name: &str, value: &T) {
     if let Err(error) = std::fs::create_dir_all(&dir) {
         logging::error(
             "install",
-            &format!("failed to create cache directory {}: {error}", dir.display()),
+            &format!(
+                "failed to create cache directory {}: {error}",
+                dir.display()
+            ),
         );
         return;
     }
     match serde_json::to_vec(value) {
         Ok(bytes) => {
             if let Err(error) = std::fs::write(dir.join(name), bytes) {
-                logging::error("install", &format!("failed to write cache file {name}: {error}"));
+                logging::error(
+                    "install",
+                    &format!("failed to write cache file {name}: {error}"),
+                );
             }
         }
         Err(error) => {
-            logging::error("install", &format!("failed to serialize cache file {name}: {error}"));
+            logging::error(
+                "install",
+                &format!("failed to serialize cache file {name}: {error}"),
+            );
         }
     }
 }
@@ -422,8 +425,12 @@ fn publish_file(
     }
     // 先取缓存文件的路径锁，另一任务仍在写该文件时等待其完成。
     let _src_guard = path_lock(&src)?;
-    let metadata = std::fs::metadata(&src)
-        .map_err(|error| io_failure(error.kind(), format!("failed to read {}: {error}", src.display())))?;
+    let metadata = std::fs::metadata(&src).map_err(|error| {
+        io_failure(
+            error.kind(),
+            format!("failed to read {}: {error}", src.display()),
+        )
+    })?;
     let _dst_guard = path_lock(&dst)?;
     if std::fs::metadata(&dst).is_ok_and(|existing| existing.len() == metadata.len()) {
         return Ok(());
@@ -485,26 +492,35 @@ pub fn install(
     let mut downloaded = 0_u64;
     let mut skipped = 0_u64;
     let mut shown = false;
-    let result = run_install(minecraft_dir, version_id, None, mirror, |event: ProgressEvent| {
-        match event {
-            ProgressEvent::TaskFinished { .. } => downloaded += 1,
-            ProgressEvent::TaskSkipped { .. } => skipped += 1,
-            _ => return,
-        }
-        shown = true;
-        let downloaded = downloaded.to_string();
-        let skipped = skipped.to_string();
-        print!(
-            "\r{}",
-            tf(
-                "install.summary",
-                &[("downloaded", downloaded.as_str()), ("skipped", skipped.as_str())],
-            )
-        );
-        if std::io::stdout().flush().is_err() {
-            // 终端输出不可用（例如管道已关闭）不影响安装本身，忽略即可。
-        }
-    });
+    let result = run_install(
+        minecraft_dir,
+        version_id,
+        None,
+        mirror,
+        |event: ProgressEvent| {
+            match event {
+                ProgressEvent::TaskFinished { .. } => downloaded += 1,
+                ProgressEvent::TaskSkipped { .. } => skipped += 1,
+                _ => return,
+            }
+            shown = true;
+            let downloaded = downloaded.to_string();
+            let skipped = skipped.to_string();
+            print!(
+                "\r{}",
+                tf(
+                    "install.summary",
+                    &[
+                        ("downloaded", downloaded.as_str()),
+                        ("skipped", skipped.as_str())
+                    ],
+                )
+            );
+            if std::io::stdout().flush().is_err() {
+                // 终端输出不可用（例如管道已关闭）不影响安装本身，忽略即可。
+            }
+        },
+    );
     if shown {
         println!();
     }
@@ -622,7 +638,10 @@ fn fabric_versions(
     if minecraft_version.trim().is_empty() {
         let versions: Vec<fabric::FabricLoaderVersion> =
             http::get_json(&mirror_url(FABRIC_GAME_LOADERS_URL, mirror))?;
-        return Ok(versions.into_iter().map(|version| version.version).collect());
+        return Ok(versions
+            .into_iter()
+            .map(|version| version.version)
+            .collect());
     }
     fetch_game_loader_versions(FABRIC_GAME_LOADERS_URL, minecraft_version, mirror)
 }
@@ -634,7 +653,10 @@ fn quilt_versions(
     if minecraft_version.trim().is_empty() {
         let versions: Vec<quilt::QuiltLoaderVersion> =
             http::get_json(&mirror_url(QUILT_GAME_LOADERS_URL, mirror))?;
-        return Ok(versions.into_iter().map(|version| version.version).collect());
+        return Ok(versions
+            .into_iter()
+            .map(|version| version.version)
+            .collect());
     }
     fetch_game_loader_versions(QUILT_GAME_LOADERS_URL, minecraft_version, mirror)
 }
@@ -649,7 +671,10 @@ fn fetch_game_loader_versions(
         &format!("{base_url}/{minecraft_version}"),
         mirror,
     ))?;
-    Ok(entries.into_iter().map(|entry| entry.loader.version).collect())
+    Ok(entries
+        .into_iter()
+        .map(|entry| entry.loader.version)
+        .collect())
 }
 
 fn forge_versions_for(
@@ -884,13 +909,16 @@ fn resolve_installer_version(
             _ => version.clone(),
         }),
         LoaderVersion::Latest | LoaderVersion::LatestStable => match kind {
-            LoaderKind::Forge => Ok(
-                forge::latest_for_minecraft(&forge_versions(mirror)?, minecraft_version)?.to_owned(),
-            ),
-            LoaderKind::NeoForge => Ok(
-                neoforge::latest_for_minecraft(&neoforge_versions(mirror)?, minecraft_version)?
-                    .to_owned(),
-            ),
+            LoaderKind::Forge => Ok(forge::latest_for_minecraft(
+                &forge_versions(mirror)?,
+                minecraft_version,
+            )?
+            .to_owned()),
+            LoaderKind::NeoForge => Ok(neoforge::latest_for_minecraft(
+                &neoforge_versions(mirror)?,
+                minecraft_version,
+            )?
+            .to_owned()),
             _ => unreachable!(),
         },
     }
@@ -956,7 +984,10 @@ fn neoforge_version_prefix(minecraft_version: &str) -> Option<String> {
 
 fn numeric_components(components: &[&str]) -> bool {
     components.iter().all(|component| {
-        !component.is_empty() && component.chars().all(|character| character.is_ascii_digit())
+        !component.is_empty()
+            && component
+                .chars()
+                .all(|character| character.is_ascii_digit())
     })
 }
 
@@ -1040,8 +1071,7 @@ pub(crate) fn fetch_version_json(
     version_id: &str,
     mirror: &str,
 ) -> Result<VersionJson, mc_launcher_core::LauncherError> {
-    let manifest: VersionManifest =
-        http::get_json(&mirror_url(VERSION_MANIFEST_URL, mirror))?;
+    let manifest: VersionManifest = http::get_json(&mirror_url(VERSION_MANIFEST_URL, mirror))?;
     let entry = manifest
         .versions
         .iter()

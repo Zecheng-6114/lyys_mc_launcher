@@ -32,7 +32,9 @@ pub enum AuthError {
     InvalidName(String),
     #[error("offline accounts have no game token")]
     OfflineAccount,
-    #[error("outside mainland China, sign in with a Microsoft account to add or use offline accounts")]
+    #[error(
+        "outside mainland China, sign in with a Microsoft account to add or use offline accounts"
+    )]
     OfflineRequiresLogin,
 }
 
@@ -48,9 +50,10 @@ impl AuthError {
             Self::NoActiveAccount => t("cli.error.auth_no_active").to_owned(),
             Self::OfflineAccount => t("cli.error.auth_offline_token").to_owned(),
             Self::OfflineRequiresLogin => t("cli.error.auth_offline_requires_login").to_owned(),
-            Self::UnknownAccount(account) => {
-                tf("cli.error.auth_unknown_account", &[("account", account.as_str())])
-            }
+            Self::UnknownAccount(account) => tf(
+                "cli.error.auth_unknown_account",
+                &[("account", account.as_str())],
+            ),
             Self::InvalidUuid(id) => tf("cli.error.auth_invalid_uuid", &[("id", id.as_str())]),
             Self::InvalidName(name) => {
                 tf("cli.error.auth_invalid_name", &[("name", name.as_str())])

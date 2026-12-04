@@ -69,12 +69,16 @@ fn parse(value: Value) -> Result<XboxToken, AuthError> {
     let token = value
         .get("Token")
         .and_then(Value::as_str)
-        .ok_or_else(|| AuthError::Protocol("Xbox authentication response is missing the token".to_owned()))?
+        .ok_or_else(|| {
+            AuthError::Protocol("Xbox authentication response is missing the token".to_owned())
+        })?
         .to_owned();
     let uhs = value
         .pointer("/DisplayClaims/xui/0/uhs")
         .and_then(Value::as_str)
-        .ok_or_else(|| AuthError::Protocol("Xbox authentication response is missing the user hash".to_owned()))?
+        .ok_or_else(|| {
+            AuthError::Protocol("Xbox authentication response is missing the user hash".to_owned())
+        })?
         .to_owned();
     Ok(XboxToken { token, uhs })
 }

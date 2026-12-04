@@ -118,7 +118,10 @@ fn parse(source: &str) -> HashMap<String, String> {
         Ok(catalog) => catalog,
         Err(error) => {
             // 语言包在编译期嵌入，解析失败说明构建产物有问题，留痕后回退为空目录。
-            logging::error("config", &format!("failed to parse embedded locale: {error}"));
+            logging::error(
+                "config",
+                &format!("failed to parse embedded locale: {error}"),
+            );
             HashMap::new()
         }
     }

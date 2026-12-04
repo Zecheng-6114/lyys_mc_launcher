@@ -57,7 +57,10 @@ impl Auth {
         let tokens = oauth::poll_device_token(&self.client, CLIENT_ID, &request)
             .await
             .map_err(|error| {
-                logging::error("auth", &format!("device code authorization failed: {error}"));
+                logging::error(
+                    "auth",
+                    &format!("device code authorization failed: {error}"),
+                );
                 error
             })?;
         logging::info("auth: device code authorized, exchanging tokens");

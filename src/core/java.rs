@@ -134,10 +134,7 @@ pub fn compatible(required: u32, actual: u32) -> bool {
 /// Prefer an exact major match, otherwise the closest newer compatible runtime.
 pub fn select(minecraft_dir: &Path, required: u32, configured: &[String]) -> Option<JavaRuntime> {
     let runtimes = discover(minecraft_dir, configured);
-    if let Some(exact) = runtimes
-        .iter()
-        .find(|runtime| runtime.major == required)
-    {
+    if let Some(exact) = runtimes.iter().find(|runtime| runtime.major == required) {
         logging::info(&format!(
             "java selected for requirement {required}: {} ({})",
             exact.executable.display(),

@@ -56,9 +56,14 @@ pub async fn login(
     let access_token = value
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| AuthError::Protocol("the Minecraft service did not return a game token".to_owned()))?
+        .ok_or_else(|| {
+            AuthError::Protocol("the Minecraft service did not return a game token".to_owned())
+        })?
         .to_owned();
-    let expires_in = value.get("expires_in").and_then(Value::as_u64).unwrap_or(86_400);
+    let expires_in = value
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(86_400);
     Ok(MinecraftToken {
         access_token,
         expires_in,

@@ -765,11 +765,10 @@ impl App {
                 .map(|instance| instance.id.clone())
                 .unwrap_or_default();
         }
-        let stale_target = self.mod_instance_id.as_ref().is_some_and(|target| {
-            !instances
-                .iter()
-                .any(|instance| &instance.id == target)
-        });
+        let stale_target = self
+            .mod_instance_id
+            .as_ref()
+            .is_some_and(|target| !instances.iter().any(|instance| &instance.id == target));
         if stale_target {
             self.mod_instance_id = None;
         }
@@ -823,7 +822,11 @@ impl App {
             return Some(record.game_dir.clone());
         }
         if self.legacy_isolate(key) {
-            Some(self.minecraft_dir().join("versions").join(&entry.version_id))
+            Some(
+                self.minecraft_dir()
+                    .join("versions")
+                    .join(&entry.version_id),
+            )
         } else {
             Some(self.minecraft_dir())
         }
@@ -1373,10 +1376,8 @@ impl App {
                             self.server_error = Some(error.to_string());
                         }
                         self.servers = list;
-                        self.server_selected = self
-                            .servers
-                            .iter()
-                            .position(|entry| entry.dir == directory);
+                        self.server_selected =
+                            self.servers.iter().position(|entry| entry.dir == directory);
                     }
                     Err(error) => {
                         logging::error("server", &error.to_string());
@@ -1677,10 +1678,7 @@ fn remove_replaced_mod_file(dir: &Path, old: &ModRecord, current_filename: &str)
     }
     if let Err(error) = std::fs::remove_file(dir.join(&old.filename)) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            logging::error(
-                "content",
-                &format!("failed to remove old mod jar: {error}"),
-            );
+            logging::error("content", &format!("failed to remove old mod jar: {error}"));
         }
     }
 }
@@ -1699,7 +1697,10 @@ fn loader_tag(version_id: &str) -> Option<&'static str> {
     }
 }
 
-fn inspect_instance(minecraft_dir: &Path, version_id: &str) -> (Option<&'static str>, Option<String>) {
+fn inspect_instance(
+    minecraft_dir: &Path,
+    version_id: &str,
+) -> (Option<&'static str>, Option<String>) {
     let path = minecraft_dir
         .join("versions")
         .join(version_id)
@@ -1793,12 +1794,14 @@ fn collect_managed_instances(
         if !entry.runtime_installed {
             logging::error(
                 "instance",
-                &format!("{}: runtime {} is missing", entry.record.id, entry.record.version_id),
+                &format!(
+                    "{}: runtime {} is missing",
+                    entry.record.id, entry.record.version_id
+                ),
             );
         }
         shadowed.insert(entry.record.version_id.clone());
-        let (loader, game_version) =
-            inspect_cached(dir, &entry.record.version_id, inspected);
+        let (loader, game_version) = inspect_cached(dir, &entry.record.version_id, inspected);
         instances.push(InstalledInstance {
             id: entry.record.id.clone(),
             name: entry.record.name.trim().to_owned(),
@@ -1845,9 +1848,7 @@ impl App {
                 | Message::ModUpdates { .. } => self.dispatch_content(ctx, message),
                 Message::ServerProgress(_)
                 | Message::ServerInstalled(_)
-                | Message::ServerLine(_) => {
-                    self.dispatch_server(message)
-                }
+                | Message::ServerLine(_) => self.dispatch_server(message),
                 Message::DirPicked { .. } | Message::Region(_) | Message::OfflineAdded { .. } => {
                     self.dispatch_account(message)
                 }

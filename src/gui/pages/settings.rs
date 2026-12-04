@@ -107,7 +107,9 @@ impl App {
             self.java_scan_row(ui);
             self.java_runtime_radios(ui);
             // 开关类改动和目录操作一样立即保存，文本输入交给“保存配置”
-            let isolate_changed = ui.checkbox(&mut self.isolate, t("settings.isolate")).changed();
+            let isolate_changed = ui
+                .checkbox(&mut self.isolate, t("settings.isolate"))
+                .changed();
             if isolate_changed {
                 logging::info(&format!(
                     "settings: version isolation toggled to {}",
@@ -141,7 +143,10 @@ impl App {
     fn java_runtime_radios(&mut self, ui: &mut egui::Ui) {
         let selected = self.java_path.trim().to_owned();
         let mut chosen: Option<String> = None;
-        if ui.radio(selected.is_empty(), t("settings.java.auto")).clicked() {
+        if ui
+            .radio(selected.is_empty(), t("settings.java.auto"))
+            .clicked()
+        {
             chosen = Some(String::new());
         }
         for runtime in &self.java_versions {
@@ -181,13 +186,14 @@ impl App {
                 self.config.memory_mb = self.memory_mb;
             }
             if response.drag_stopped() {
-                logging::info(&format!(
-                    "settings: memory set to {} MB",
-                    self.memory_mb
-                ));
+                logging::info(&format!("settings: memory set to {} MB", self.memory_mb));
             }
             if self.memory_mb == 0 {
-                ui.label(egui::RichText::new(t("settings.memory_auto")).weak().small());
+                ui.label(
+                    egui::RichText::new(t("settings.memory_auto"))
+                        .weak()
+                        .small(),
+                );
             }
         });
     }
@@ -398,9 +404,7 @@ impl App {
         }
         if let Some(index) = remove {
             if let Some(path) = self.trimmed_dir_path(index) {
-                logging::info(&format!(
-                    "settings: removing minecraft dir {path}"
-                ));
+                logging::info(&format!("settings: removing minecraft dir {path}"));
             }
             self.remove_dir(index);
         }
@@ -432,9 +436,7 @@ impl App {
     /// 切换当前目录；路径为空或越界时保持原状。
     fn activate_dir_path(&mut self, index: usize) {
         if let Some(path) = self.trimmed_dir_path(index) {
-            logging::info(&format!(
-                "settings: switching minecraft dir to {path}"
-            ));
+            logging::info(&format!("settings: switching minecraft dir to {path}"));
             self.use_dir(&path);
         }
     }
@@ -571,7 +573,10 @@ impl App {
         ui.group(|ui| {
             ui.label(egui::RichText::new(t("settings.update")).strong());
             let current = env!("CARGO_PKG_VERSION").to_owned();
-            ui.label(tf("settings.update.current", &[("version", current.as_str())]));
+            ui.label(tf(
+                "settings.update.current",
+                &[("version", current.as_str())],
+            ));
             let busy = self.update_busy();
             ui.horizontal(|ui| {
                 if ui
@@ -677,11 +682,7 @@ impl App {
 /// 单个独立实例的编辑区块，返回是否有字段被修改。
 /// 不接收 &mut self：保存要等渲染结束后调用，
 /// 避免与渲染期间对实例记录的借用冲突。
-fn managed_instance_group(
-    ui: &mut egui::Ui,
-    id: &str,
-    installed: &mut instance::Instance,
-) -> bool {
+fn managed_instance_group(ui: &mut egui::Ui, id: &str, installed: &mut instance::Instance) -> bool {
     let mut changed = false;
     ui.group(|ui| {
         ui.label(
@@ -841,7 +842,10 @@ fn legacy_instance_entry<'a>(
 
 /// 旧实例单独配置的输入控件。
 fn legacy_instance_fields(ui: &mut egui::Ui, entry: &mut InstanceConfig, id: &str) {
-    if ui.checkbox(&mut entry.isolate, t("settings.isolate")).changed() {
+    if ui
+        .checkbox(&mut entry.isolate, t("settings.isolate"))
+        .changed()
+    {
         logging::info(&format!(
             "settings: instance {id} isolation toggled to {}",
             entry.isolate

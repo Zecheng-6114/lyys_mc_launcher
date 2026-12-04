@@ -121,10 +121,7 @@ impl App {
                     .speed(64.0),
             );
             if memory_response.drag_stopped() {
-                logging::info(&format!(
-                    "server: memory set to {} MB",
-                    self.server_memory
-                ));
+                logging::info(&format!("server: memory set to {} MB", self.server_memory));
             }
             ui.label(t("server.port"));
             let port_response = ui.add(
@@ -341,7 +338,10 @@ impl App {
     fn server_install_request(&mut self) -> Option<(ServerDef, String, bool)> {
         let version = self.server_version.trim().to_owned();
         if version.is_empty() {
-            logging::error("server", "server install rejected: minecraft version is empty");
+            logging::error(
+                "server",
+                "server install rejected: minecraft version is empty",
+            );
             self.server_error = Some(t("install.need_version").to_owned());
             return None;
         }
@@ -414,8 +414,7 @@ impl App {
             Err(error) => {
                 logging::error("server", &error.to_string());
                 let error = error.to_string();
-                self.server_error =
-                    Some(tf("server.start_failed", &[("error", error.as_str())]));
+                self.server_error = Some(tf("server.start_failed", &[("error", error.as_str())]));
             }
         }
     }

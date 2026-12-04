@@ -120,10 +120,7 @@ fn mod_result_actions(
             ),
         );
         if link.clicked() {
-            logging::info(&format!(
-                "content: opened modrinth page for {}",
-                hit.slug
-            ));
+            logging::info(&format!("content: opened modrinth page for {}", hit.slug));
         }
         action
     })

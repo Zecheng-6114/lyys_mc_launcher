@@ -170,7 +170,11 @@ pub fn add(servers: &mut Vec<ServerDef>, def: ServerDef) -> Result<(), ServerErr
     if servers.iter().any(|server| server.dir == def.dir) {
         logging::error(
             "server",
-            &format!("cannot add server {}: directory already in use {}", def.name, def.dir.display()),
+            &format!(
+                "cannot add server {}: directory already in use {}",
+                def.name,
+                def.dir.display()
+            ),
         );
         return Err(ServerError::Duplicate(def.dir.display().to_string()));
     }
@@ -189,12 +193,9 @@ pub fn add(servers: &mut Vec<ServerDef>, def: ServerDef) -> Result<(), ServerErr
 
 /// 移除服务端记录，返回被移除的定义。
 pub fn remove(servers: &mut Vec<ServerDef>, key: &str) -> Result<Option<ServerDef>, ServerError> {
-    let Some(index) = servers
-        .iter()
-        .position(|server| {
-            server.name == key.trim() || server.dir.as_path() == Path::new(key.trim())
-        })
-    else {
+    let Some(index) = servers.iter().position(|server| {
+        server.name == key.trim() || server.dir.as_path() == Path::new(key.trim())
+    }) else {
         return Ok(None);
     };
     let removed = servers.remove(index);

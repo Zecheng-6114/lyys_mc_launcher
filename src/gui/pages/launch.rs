@@ -61,10 +61,7 @@ impl App {
                         .clicked()
                     {
                         self.launch_version = instance.id.clone();
-                        logging::info(&format!(
-                            "launch: selected instance {}",
-                            instance.id
-                        ));
+                        logging::info(&format!("launch: selected instance {}", instance.id));
                     }
                 }
             });
@@ -86,7 +83,11 @@ impl App {
             .effective_java(&selected)
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| t("settings.java.auto").to_owned());
-        let isolation = if isolate { t("common.on") } else { t("common.off") };
+        let isolation = if isolate {
+            t("common.on")
+        } else {
+            t("common.off")
+        };
         let memory_mb = self.effective_memory(&selected);
         let memory = if memory_mb == 0 {
             t("settings.memory_auto").to_owned()
@@ -142,7 +143,11 @@ impl App {
         let game_dir = entry.record.as_ref().map(|record| record.game_dir.clone());
         let java = self.effective_java(&key);
         let java_candidates = self.java_candidates();
-        let isolate = if entry.managed { false } else { self.effective_isolate(&key) };
+        let isolate = if entry.managed {
+            false
+        } else {
+            self.effective_isolate(&key)
+        };
         let memory_mb = self.effective_memory(&key);
         logging::info(&format!(
             "launch requested: version={version}, dir={}, isolate={isolate}, memory_mb={memory_mb}",
@@ -167,7 +172,10 @@ impl App {
                     logging::info(&format!("launched version {version}, pid {pid}"));
                     tf(
                         "cli.launch.launched",
-                        &[("name", version.as_str()), ("pid", pid.to_string().as_str())],
+                        &[
+                            ("name", version.as_str()),
+                            ("pid", pid.to_string().as_str()),
+                        ],
                     )
                 }
                 Err(error) => error,
@@ -209,29 +217,21 @@ struct LaunchParams<'a> {
 }
 
 async fn launch_task(auth: &Auth, params: LaunchParams<'_>) -> Result<u32, String> {
-    let session = auth
-        .refresh_current()
-        .await
-        .map_err(|error| {
+    let session = auth.refresh_current().await.map_err(|error| {
+        logging::error("auth", &error.to_string());
+        error.message()
+    })?;
+    if session.state == SessionState::Offline {
+        auth.ensure_offline_allowed().await.map_err(|error| {
             logging::error("auth", &error.to_string());
             error.message()
         })?;
-    if session.state == SessionState::Offline {
-        auth.ensure_offline_allowed()
-            .await
-            .map_err(|error| {
-                logging::error("auth", &error.to_string());
-                error.message()
-            })?;
         spawn_game(&params, LaunchAccount::Offline(&session.profile))
     } else {
-        let token = auth
-            .current_game_token()
-            .await
-            .map_err(|error| {
-                logging::error("auth", &error.to_string());
-                error.message()
-            })?;
+        let token = auth.current_game_token().await.map_err(|error| {
+            logging::error("auth", &error.to_string());
+            error.message()
+        })?;
         spawn_game(&params, LaunchAccount::Microsoft(&token))
     }
 }

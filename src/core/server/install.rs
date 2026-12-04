@@ -88,7 +88,10 @@ fn install_vanilla(
         label: "server.jar".to_owned(),
     };
     reporter(tf("server.stage.download", &[("name", "server.jar")]));
-    execute_plan(&DownloadPlan { tasks: vec![task] }, &mut |_event: ProgressEvent| {})?;
+    execute_plan(
+        &DownloadPlan { tasks: vec![task] },
+        &mut |_event: ProgressEvent| {},
+    )?;
     Ok(())
 }
 
@@ -97,12 +100,8 @@ fn install_fabric(
     mirror: &str,
     reporter: &mut dyn FnMut(String),
 ) -> Result<(), ServerError> {
-    let loader_version = resolve_loader_version(
-        def,
-        LoaderKind::Fabric,
-        mirror,
-        ServerLoader::Fabric,
-    )?;
+    let loader_version =
+        resolve_loader_version(def, LoaderKind::Fabric, mirror, ServerLoader::Fabric)?;
     let installer_version = latest_installer_version(FABRIC_INSTALLER_URL, mirror)?;
     let url = format!(
         "https://meta.fabricmc.net/v2/versions/loader/{}/{}/{}/server/jar",
@@ -115,7 +114,10 @@ fn install_fabric(
         label: "server.jar".to_owned(),
     };
     reporter(tf("server.stage.download", &[("name", "server.jar")]));
-    execute_plan(&DownloadPlan { tasks: vec![task] }, &mut |_event: ProgressEvent| {})?;
+    execute_plan(
+        &DownloadPlan { tasks: vec![task] },
+        &mut |_event: ProgressEvent| {},
+    )?;
     def.loader_version = loader_version;
     Ok(())
 }
@@ -140,7 +142,10 @@ fn install_quilt(
         label: "quilt-installer".to_owned(),
     };
     reporter(tf("server.stage.download", &[("name", "Quilt installer")]));
-    execute_plan(&DownloadPlan { tasks: vec![task] }, &mut |_event: ProgressEvent| {})?;
+    execute_plan(
+        &DownloadPlan { tasks: vec![task] },
+        &mut |_event: ProgressEvent| {},
+    )?;
     let java = def.java_executable();
     client_install::ensure_java_available(&java)?;
     reporter(tf("server.stage.installer", &[("name", "Quilt")]));
@@ -188,20 +193,18 @@ fn install_installer_loader(
         },
         mirror,
     );
-    let installer = cache_installer(&format!(
-        "{loader_name}-{loader_version}-installer.jar"
-    ))?;
+    let installer = cache_installer(&format!("{loader_name}-{loader_version}-installer.jar"))?;
     let task = DownloadTask {
         url: installer_url,
         destination: installer.clone(),
         checksum: None,
         label: format!("{loader_name} installer"),
     };
-    reporter(tf(
-        "server.stage.download",
-        &[("name", def.loader.label())],
-    ));
-    execute_plan(&DownloadPlan { tasks: vec![task] }, &mut |_event: ProgressEvent| {})?;
+    reporter(tf("server.stage.download", &[("name", def.loader.label())]));
+    execute_plan(
+        &DownloadPlan { tasks: vec![task] },
+        &mut |_event: ProgressEvent| {},
+    )?;
     let java = def.java_executable();
     client_install::ensure_java_available(&java)?;
     reporter(tf(
@@ -224,15 +227,17 @@ fn resolve_loader_version(
         return Ok(configured.to_owned());
     }
     let versions = client_install::loader_versions(kind, &def.minecraft_version, mirror)?;
-    versions.into_iter().next().ok_or_else(|| ServerError::NoLoaderVersion {
-        loader: loader.label().to_owned(),
-        version: def.minecraft_version.clone(),
-    })
+    versions
+        .into_iter()
+        .next()
+        .ok_or_else(|| ServerError::NoLoaderVersion {
+            loader: loader.label().to_owned(),
+            version: def.minecraft_version.clone(),
+        })
 }
 
 fn latest_installer_version(url: &str, mirror: &str) -> Result<String, ServerError> {
-    let entries: Vec<InstallerEntry> =
-        http::get_json(&client_install::mirror_url(url, mirror))?;
+    let entries: Vec<InstallerEntry> = http::get_json(&client_install::mirror_url(url, mirror))?;
     entries
         .into_iter()
         .next()
@@ -346,9 +351,7 @@ fn write_start_scripts(def: &ServerDef) -> Result<(), ServerError> {
     };
     let (bat, sh) = match def.server_jar() {
         Some(jar) => (
-            format!(
-                "@echo off\r\ncd /d %~dp0\r\njava {memory}-jar {jar} nogui\r\npause\r\n"
-            ),
+            format!("@echo off\r\ncd /d %~dp0\r\njava {memory}-jar {jar} nogui\r\npause\r\n"),
             format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec java {memory}-jar {jar} nogui\n"),
         ),
         None => (

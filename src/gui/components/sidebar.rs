@@ -19,8 +19,7 @@ impl App {
             let has_valid_microsoft = accounts
                 .iter()
                 .any(|account| account.state == SessionState::Valid);
-            let offline_blocked =
-                self.region == Some(Region::Other) && !has_valid_microsoft;
+            let offline_blocked = self.region == Some(Region::Other) && !has_valid_microsoft;
             for account in &accounts {
                 self.account_entry_row(ui, account);
             }
@@ -52,10 +51,8 @@ impl App {
                     Err(error) => {
                         logging::error("auth", &error.to_string());
                         let detail = error.message();
-                        self.log.push(tf(
-                            "error.account_active",
-                            &[("error", detail.as_str())],
-                        ));
+                        self.log
+                            .push(tf("error.account_active", &[("error", detail.as_str())]));
                     }
                 }
             }
@@ -69,10 +66,8 @@ impl App {
                     Err(error) => {
                         logging::error("auth", &error.to_string());
                         let detail = error.message();
-                        self.log.push(tf(
-                            "error.account_remove",
-                            &[("error", detail.as_str())],
-                        ))
+                        self.log
+                            .push(tf("error.account_remove", &[("error", detail.as_str())]))
                     }
                 }
             }
@@ -85,12 +80,8 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(t("accounts.offline_name"));
             ui.text_edit_singleline(&mut self.offline_name);
-            let enabled =
-                !self.logging_in && !self.offline_adding && !offline_blocked;
-            let response = ui.add_enabled(
-                enabled,
-                egui::Button::new(t("accounts.add_offline")),
-            );
+            let enabled = !self.logging_in && !self.offline_adding && !offline_blocked;
+            let response = ui.add_enabled(enabled, egui::Button::new(t("accounts.add_offline")));
             let response = if offline_blocked {
                 response.on_disabled_hover_text(t("accounts.offline_requires_login"))
             } else {

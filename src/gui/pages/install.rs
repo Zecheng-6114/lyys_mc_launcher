@@ -96,8 +96,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(t("install.version"));
             ui.add(
-                egui::TextEdit::singleline(&mut self.install_version)
-                    .id_salt("install_version"),
+                egui::TextEdit::singleline(&mut self.install_version).id_salt("install_version"),
             );
             if ui
                 .add_enabled(
@@ -162,11 +161,7 @@ impl App {
                     if ui
                         .selectable_label(
                             selected,
-                            format!(
-                                "{}  ({})",
-                                version.id,
-                                version_kind_label(&version.kind)
-                            ),
+                            format!("{}  ({})", version.id, version_kind_label(&version.kind)),
                         )
                         .clicked()
                     {
@@ -204,10 +199,7 @@ impl App {
                         .selectable_value(&mut self.install_loader, choice, choice.label())
                         .changed()
                     {
-                        logging::info(&format!(
-                            "install: selected loader {}",
-                            choice.label()
-                        ));
+                        logging::info(&format!("install: selected loader {}", choice.label()));
                     }
                 }
             });
@@ -233,10 +225,8 @@ impl App {
                 self.install_loader.label(),
                 self.install_version.trim()
             ));
-            self.loader_versions_key = Some((
-                self.install_loader,
-                self.install_version.trim().to_owned(),
-            ));
+            self.loader_versions_key =
+                Some((self.install_loader, self.install_version.trim().to_owned()));
             self.reload_loader_versions(ui.ctx());
         }
         if self.loader_versions_loading {
@@ -267,9 +257,7 @@ impl App {
                             .clicked()
                         {
                             self.install_loader_version = version.clone();
-                            logging::info(&format!(
-                                "install: selected loader version {version}"
-                            ));
+                            logging::info(&format!("install: selected loader version {version}"));
                         }
                     }
                 });

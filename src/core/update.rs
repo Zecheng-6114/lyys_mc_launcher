@@ -13,7 +13,8 @@ use thiserror::Error;
 use crate::core::logging;
 
 /// 发布产物所在的 GitHub 仓库，与 release 工作流保持一致。
-const RELEASES_URL: &str = "https://api.github.com/repos/Zecheng-6114/lyys_mc_launcher/releases?per_page=30";
+const RELEASES_URL: &str =
+    "https://api.github.com/repos/Zecheng-6114/lyys_mc_launcher/releases?per_page=30";
 const USER_AGENT: &str = concat!("lyys_mc_launcher/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Error)]
@@ -107,7 +108,10 @@ pub async fn check() -> Result<Option<Release>, UpdateError> {
         if release.draft || (!allow_prerelease && release.prerelease) {
             continue;
         }
-        let version = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
+        let version = release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name);
         if compare_versions(version, current) != Ordering::Greater {
             continue;
         }
@@ -131,7 +135,10 @@ pub async fn check() -> Result<Option<Release>, UpdateError> {
 
 /// 下载新版本压缩包并原地替换当前可执行文件。
 pub async fn install(release: &Release) -> Result<(), UpdateError> {
-    logging::info(&format!("update install started: version={}", release.version));
+    logging::info(&format!(
+        "update install started: version={}",
+        release.version
+    ));
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(600))
@@ -143,7 +150,10 @@ pub async fn install(release: &Release) -> Result<(), UpdateError> {
         .map_err(|error| {
             logging::error(
                 "update",
-                &format!("failed to download checksum for {}: {error}", release.version),
+                &format!(
+                    "failed to download checksum for {}: {error}",
+                    release.version
+                ),
             );
             error
         })?
@@ -158,7 +168,10 @@ pub async fn install(release: &Release) -> Result<(), UpdateError> {
         .map_err(|error| {
             logging::error(
                 "update",
-                &format!("failed to download archive for {}: {error}", release.version),
+                &format!(
+                    "failed to download archive for {}: {error}",
+                    release.version
+                ),
             );
             error
         })?
@@ -204,11 +217,17 @@ pub async fn install(release: &Release) -> Result<(), UpdateError> {
     replace_binary(&binary).map_err(|error| {
         logging::error(
             "update",
-            &format!("failed to replace launcher binary for {}: {error}", release.version),
+            &format!(
+                "failed to replace launcher binary for {}: {error}",
+                release.version
+            ),
         );
         error
     })?;
-    logging::info(&format!("update {}: launcher binary replaced", release.version));
+    logging::info(&format!(
+        "update {}: launcher binary replaced",
+        release.version
+    ));
     Ok(())
 }
 
@@ -251,8 +270,9 @@ fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
     let mut zip = zip::ZipArchive::new(Cursor::new(archive))
         .map_err(|error| UpdateError::Pack(error.to_string()))?;
     for index in 0..zip.len() {
-        let mut file =
-            zip.by_index(index).map_err(|error| UpdateError::Pack(error.to_string()))?;
+        let mut file = zip
+            .by_index(index)
+            .map_err(|error| UpdateError::Pack(error.to_string()))?;
         let name = file
             .name()
             .map_err(|error| UpdateError::Pack(error.to_string()))?

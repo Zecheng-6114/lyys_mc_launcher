@@ -12,10 +12,10 @@ use crate::core::i18n::{self, t, tf};
 use crate::core::install;
 use crate::core::instance::{self, InstanceError, InstanceLayout, InstanceRecord};
 use crate::core::java;
-use crate::core::logging;
 use crate::core::launch::{self, LaunchAccount, LaunchError, LaunchRequest};
+use crate::core::logging;
 use crate::core::modpack::{self, InstallOptions, PackProgress};
-use crate::core::modrinth::{self, ModrinthError, ModSearchRequest};
+use crate::core::modrinth::{self, ModSearchRequest, ModrinthError};
 use crate::core::server::{self, ServerDef, ServerError, ServerLoader};
 #[cfg(feature = "self-update")]
 use crate::core::update;
@@ -114,9 +114,10 @@ impl CliError {
                 let status = status.to_string();
                 tf("cli.error.game_exit", &[("status", status.as_str())])
             }
-            Self::UnknownServerLoader(loader) => {
-                tf("cli.error.unknown_server_loader", &[("loader", loader.as_str())])
-            }
+            Self::UnknownServerLoader(loader) => tf(
+                "cli.error.unknown_server_loader",
+                &[("loader", loader.as_str())],
+            ),
             Self::UnknownLoader(loader) => {
                 tf("cli.error.unknown_loader", &[("loader", loader.as_str())])
             }
@@ -854,7 +855,10 @@ async fn run_account(action: AccountAction) -> Result<(), CliError> {
             auth.set_active(&resolved.profile.id)?;
             println!(
                 "{}",
-                tf("cli.account.active_set", &[("account", resolved.profile.name.as_str())])
+                tf(
+                    "cli.account.active_set",
+                    &[("account", resolved.profile.name.as_str())]
+                )
             );
         }
         AccountAction::Remove { account } => {
@@ -862,7 +866,10 @@ async fn run_account(action: AccountAction) -> Result<(), CliError> {
             auth.remove(&resolved.profile.id)?;
             println!(
                 "{}",
-                tf("cli.account.removed", &[("account", resolved.profile.name.as_str())])
+                tf(
+                    "cli.account.removed",
+                    &[("account", resolved.profile.name.as_str())]
+                )
             );
         }
         AccountAction::Current => {
@@ -880,7 +887,11 @@ fn resolve_account(auth: &Auth, query: &str) -> Result<AccountSession, CliError>
     let matched = accounts
         .iter()
         .find(|account| account.profile.id.eq_ignore_ascii_case(query))
-        .or_else(|| accounts.iter().find(|account| account.profile.name == query))
+        .or_else(|| {
+            accounts
+                .iter()
+                .find(|account| account.profile.name == query)
+        })
         .or_else(|| {
             accounts
                 .iter()
@@ -905,15 +916,11 @@ async fn run_install(args: InstallArgs) -> Result<(), CliError> {
         None => None,
     };
     let mirror = config.download_mirror.trim().to_owned();
-    let installed_version = install_version(&minecraft_dir, &version_id, loader, &java, &mirror).await?;
+    let installed_version =
+        install_version(&minecraft_dir, &version_id, loader, &java, &mirror).await?;
     let name = args.name.as_deref().unwrap_or("");
-    let instance = instance::create_for_version(
-        &minecraft_dir,
-        &installed_version,
-        name,
-        layout,
-        "local",
-    )?;
+    let instance =
+        instance::create_for_version(&minecraft_dir, &installed_version, name, layout, "local")?;
     // 显式指定 --minecraft-dir 时把目录登记下来，list/launch 才能直接看到。
     config.register_dir(&minecraft_dir.display().to_string());
     config.save()?;
@@ -957,7 +964,10 @@ async fn install_version(
                     "\r{}",
                     tf(
                         "install.summary",
-                        &[("downloaded", downloaded.as_str()), ("skipped", skipped.as_str())],
+                        &[
+                            ("downloaded", downloaded.as_str()),
+                            ("skipped", skipped.as_str())
+                        ],
                     )
                 );
                 if std::io::Write::flush(&mut std::io::stdout()).is_err() {
@@ -1141,7 +1151,10 @@ fn run_server_start(key: &str) -> Result<(), CliError> {
         }
         if let Some(status) = handle.try_wait()? {
             let status = status.to_string();
-            logging::info(&format!("server {} exited with status {}", def.name, status));
+            logging::info(&format!(
+                "server {} exited with status {}",
+                def.name, status
+            ));
             println!(
                 "{}",
                 tf("cli.server.exited", &[("status", status.as_str())])
@@ -1217,13 +1230,7 @@ fn run_instance_create(
         ));
     }
     let name = name.unwrap_or("");
-    let created = instance::create_for_version(
-        &minecraft_dir,
-        version,
-        name,
-        layout,
-        "local",
-    )?;
+    let created = instance::create_for_version(&minecraft_dir, version, name, layout, "local")?;
     logging::info(&format!(
         "created instance {} for version {} in {}",
         created.id(),
@@ -1276,7 +1283,10 @@ fn run_instance_list() -> Result<(), CliError> {
         println!("{}", tf("cli.instance.none", &[("dir", dir.as_str())]));
         return Ok(());
     }
-    println!("{}", tf("cli.instance.list_header", &[("dir", dir.as_str())]));
+    println!(
+        "{}",
+        tf("cli.instance.list_header", &[("dir", dir.as_str())])
+    );
     for instance in &scan.instances {
         println!(
             "{}",
@@ -1300,7 +1310,10 @@ fn run_instance_list() -> Result<(), CliError> {
         }
     }
     for warning in &scan.warnings {
-        println!("{}", tf("cli.instance.warning", &[("warning", warning.as_str())]));
+        println!(
+            "{}",
+            tf("cli.instance.warning", &[("warning", warning.as_str())])
+        );
     }
     Ok(())
 }
@@ -1309,11 +1322,17 @@ fn run_instance_remove(query: &str) -> Result<(), CliError> {
     let config = LauncherConfig::load()?;
     let minecraft_dir = resolve_minecraft_dir(None, &config)?;
     let Some(instance) = instance::find(&minecraft_dir, query) else {
-        return Err(usage("cli.error.instance_not_found", &[("instance", query)]));
+        return Err(usage(
+            "cli.error.instance_not_found",
+            &[("instance", query)],
+        ));
     };
     let id = instance.record.id.clone();
     instance::remove(&minecraft_dir, &id)?;
-    println!("{}", tf("cli.instance.removed", &[("instance", id.as_str())]));
+    println!(
+        "{}",
+        tf("cli.instance.removed", &[("instance", id.as_str())])
+    );
     logging::info(&format!(
         "removed instance {id} from {}",
         minecraft_dir.display()
@@ -1367,7 +1386,11 @@ async fn run_launch(args: LaunchArgs) -> Result<(), CliError> {
             ],
         )
     );
-    logging::info(&format!("launched version {}, pid {}", args.version, child.id()));
+    logging::info(&format!(
+        "launched version {}, pid {}",
+        args.version,
+        child.id()
+    ));
     // 子进程继承终端输出，不等到它退出就交还 shell 会把游戏日志和提示符搅在一起
     let status = child.wait().map_err(AuthError::from)?;
     if !status.success() {
@@ -1444,11 +1467,7 @@ fn run_list() -> Result<(), CliError> {
     }
     println!("{}", tf("cli.list.header", &[("dir", dir.as_str())]));
     for instance in &scan.instances {
-        println!(
-            "  {}  ({})",
-            instance.display_name(),
-            instance.record.id
-        );
+        println!("  {}  ({})", instance.display_name(), instance.record.id);
     }
     for version in &legacy {
         let name = config.instance_name(version);
@@ -1509,21 +1528,23 @@ async fn run_search(args: SearchArgs) -> Result<(), CliError> {
             "{}",
             tf(
                 "cli.search.hit",
-                &[("title", hit.title.as_str()), ("downloads", downloads.as_str())],
+                &[
+                    ("title", hit.title.as_str()),
+                    ("downloads", downloads.as_str())
+                ],
             )
         );
-        println!(
-            "  https://modrinth.com/{}/{}",
-            kind.url_segment(),
-            hit.slug
-        );
+        println!("  https://modrinth.com/{}/{}", kind.url_segment(), hit.slug);
     }
     println!();
     let total_hits = group_thousands(result.total_hits);
     let shown = result.hits.len().to_string();
     println!(
         "{}",
-        tf("cli.search.results", &[("total", total_hits.as_str()), ("shown", shown.as_str())])
+        tf(
+            "cli.search.results",
+            &[("total", total_hits.as_str()), ("shown", shown.as_str())]
+        )
     );
     Ok(())
 }
@@ -1546,8 +1567,14 @@ async fn run_download(args: DownloadArgs) -> Result<(), CliError> {
 
     let outcome = match kind {
         modrinth::ProjectType::Mod => {
-            modrinth::install_with_dependencies(&args.project, game_version, loader, &target, &mut |_| {})
-                .await?
+            modrinth::install_with_dependencies(
+                &args.project,
+                game_version,
+                loader,
+                &target,
+                &mut |_| {},
+            )
+            .await?
         }
         _ => modrinth::install_content(&args.project, game_version, &target, &mut |_| {}).await?,
     };
@@ -1572,7 +1599,13 @@ async fn run_download(args: DownloadArgs) -> Result<(), CliError> {
     println!("{}", tf("common.saved_to", &[("path", directory.as_str())]));
     if !outcome.skipped.is_empty() {
         let skipped = outcome.skipped.join(", ");
-        println!("{}", tf("content.missing_dependencies", &[("list", skipped.as_str())]));
+        println!(
+            "{}",
+            tf(
+                "content.missing_dependencies",
+                &[("list", skipped.as_str())]
+            )
+        );
     }
     Ok(())
 }
@@ -1585,10 +1618,9 @@ fn download_target(args: &DownloadArgs, kind: modrinth::ProjectType) -> Result<P
     let config = LauncherConfig::load()?;
     // 这里只读取路径，克隆以免把 args.minecraft_dir 移出后无法再借用其它字段。
     let base = resolve_minecraft_dir(args.minecraft_dir.clone(), &config)?;
-    let isolate = args
-        .instance
-        .as_deref()
-        .map_or(config.isolate, |instance| config.effective_isolate(instance));
+    let isolate = args.instance.as_deref().map_or(config.isolate, |instance| {
+        config.effective_isolate(instance)
+    });
     let game_dir = match args.instance.as_deref() {
         Some(instance) if isolate => base.join("versions").join(instance),
         _ => base,
@@ -1620,11 +1652,26 @@ async fn run_modpack(args: ModpackArgs) -> Result<(), CliError> {
                 "{}",
                 tf(
                     "cli.modpack.title",
-                    &[("name", pack.name.as_str()), ("version", pack.version.as_str())]
+                    &[
+                        ("name", pack.name.as_str()),
+                        ("version", pack.version.as_str())
+                    ]
                 )
             );
-            println!("{}", tf("cli.modpack.provider", &[("provider", pack.provider.name())]));
-            println!("{}", tf("cli.modpack.minecraft", &[("version", pack.game_version.as_str())]));
+            println!(
+                "{}",
+                tf(
+                    "cli.modpack.provider",
+                    &[("provider", pack.provider.name())]
+                )
+            );
+            println!(
+                "{}",
+                tf(
+                    "cli.modpack.minecraft",
+                    &[("version", pack.game_version.as_str())]
+                )
+            );
             if let Some(loader) = &pack.loader {
                 println!(
                     "{}",
@@ -1635,7 +1682,10 @@ async fn run_modpack(args: ModpackArgs) -> Result<(), CliError> {
                 );
             }
             if !pack.author.trim().is_empty() {
-                println!("{}", tf("cli.modpack.author", &[("author", pack.author.as_str())]));
+                println!(
+                    "{}",
+                    tf("cli.modpack.author", &[("author", pack.author.as_str())])
+                );
             }
             if !pack.description.trim().is_empty() {
                 println!("{}", pack.description);
@@ -1722,7 +1772,10 @@ async fn run_modpack_install(args: ModpackInstallArgs) -> Result<(), CliError> {
 fn print_modpack_install_report(report: &modpack::InstallReport) {
     println!(
         "{}",
-        tf("modpack.installed", &[("version", report.version_id.as_str())])
+        tf(
+            "modpack.installed",
+            &[("version", report.version_id.as_str())]
+        )
     );
     println!("{}", report.timings.summary());
     let files = report.files.to_string();
@@ -1749,7 +1802,9 @@ fn print_modpack_install_report(report: &modpack::InstallReport) {
 async fn run_update(args: UpdateArgs) -> Result<(), CliError> {
     let current = env!("CARGO_PKG_VERSION");
     let Some(release) = update::check().await? else {
-        logging::info(&format!("launcher update check: already latest ({current})"));
+        logging::info(&format!(
+            "launcher update check: already latest ({current})"
+        ));
         println!("{}", tf("cli.update.latest", &[("version", current)]));
         return Ok(());
     };
@@ -1769,7 +1824,10 @@ async fn run_update(args: UpdateArgs) -> Result<(), CliError> {
     }
     println!(
         "{}",
-        tf("cli.update.downloading", &[("version", release.version.as_str())])
+        tf(
+            "cli.update.downloading",
+            &[("version", release.version.as_str())]
+        )
     );
     update::install(&release).await?;
     logging::info(&format!(
@@ -1778,7 +1836,10 @@ async fn run_update(args: UpdateArgs) -> Result<(), CliError> {
     ));
     println!(
         "{}",
-        tf("cli.update.updated", &[("version", release.version.as_str())])
+        tf(
+            "cli.update.updated",
+            &[("version", release.version.as_str())]
+        )
     );
     Ok(())
 }
@@ -1813,7 +1874,10 @@ fn group_thousands(value: u64) -> String {
 fn validate_java_path(path: &Path) -> Result<(), CliError> {
     if !path.is_file() {
         let text = path.display().to_string();
-        return Err(usage("cli.error.java_not_found", &[("path", text.as_str())]));
+        return Err(usage(
+            "cli.error.java_not_found",
+            &[("path", text.as_str())],
+        ));
     }
     Ok(())
 }
@@ -1850,7 +1914,15 @@ fn run_config(action: ConfigAction) -> Result<(), CliError> {
             no_isolate,
             java,
             memory,
-        } => run_config_instance(&mut config, version, global, isolate, no_isolate, java, memory),
+        } => run_config_instance(
+            &mut config,
+            version,
+            global,
+            isolate,
+            no_isolate,
+            java,
+            memory,
+        ),
     }
 }
 
@@ -1876,7 +1948,13 @@ fn run_config_show(config: &LauncherConfig) -> Result<(), CliError> {
             println!("  {path}");
         }
     }
-    println!("{}", tf("common.version_isolation", &[("value", yes_no(config.isolate))]));
+    println!(
+        "{}",
+        tf(
+            "common.version_isolation",
+            &[("value", yes_no(config.isolate))]
+        )
+    );
     print_dirs(config);
     Ok(())
 }
@@ -2092,7 +2170,10 @@ fn save_instance_record(
         "{}",
         tf(
             "cli.config.instance_saved",
-            &[("instance", version), ("path", path.display().to_string().as_str())],
+            &[
+                ("instance", version),
+                ("path", path.display().to_string().as_str())
+            ],
         )
     );
     Ok(())
@@ -2184,7 +2265,11 @@ fn memory_label(memory_mb: u32) -> String {
 }
 
 fn yes_no(value: bool) -> &'static str {
-    if value { t("common.on") } else { t("common.off") }
+    if value {
+        t("common.on")
+    } else {
+        t("common.off")
+    }
 }
 
 fn resolve_minecraft_dir(
@@ -2194,10 +2279,7 @@ fn resolve_minecraft_dir(
     if let Some(dir) = dir {
         return Ok(dir);
     }
-    let configured = config
-        .active_dir()
-        .map(|dir| dir.path.trim())
-        .unwrap_or("");
+    let configured = config.active_dir().map(|dir| dir.path.trim()).unwrap_or("");
     if !configured.is_empty() {
         return Ok(PathBuf::from(configured));
     }
@@ -2251,10 +2333,7 @@ fn print_dir_entry(index: usize, active: Option<usize>, dir: &config::MinecraftD
 
 fn print_instance_entry(id: &str, entry: &InstanceConfig) {
     if entry.use_global {
-        println!(
-            "{}",
-            tf("cli.config.instance_global", &[("instance", id)])
-        );
+        println!("{}", tf("cli.config.instance_global", &[("instance", id)]));
         return;
     }
     let java = if entry.java_path.trim().is_empty() {

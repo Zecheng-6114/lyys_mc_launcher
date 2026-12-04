@@ -77,7 +77,10 @@ impl Client {
         }
     }
 
-    pub(crate) async fn resolve_file(&self, request: &FileRequest) -> Result<CurseFile, ModpackError> {
+    pub(crate) async fn resolve_file(
+        &self,
+        request: &FileRequest,
+    ) -> Result<CurseFile, ModpackError> {
         let FileRequest {
             project_id,
             file_id,
@@ -247,7 +250,13 @@ pub(crate) async fn resolve_many(
             let client = Arc::clone(&client);
             set.spawn(async move {
                 let key = (request.project_id, request.file_id);
-                (key, client.resolve_file(&request).await.map_err(|error| error.to_string()))
+                (
+                    key,
+                    client
+                        .resolve_file(&request)
+                        .await
+                        .map_err(|error| error.to_string()),
+                )
             });
         }
         if let Some(joined) = set.join_next().await {

@@ -47,8 +47,9 @@ pub async fn request_device_code(
     if !status.is_success() {
         return Err(AuthError::Protocol(http::describe_error(&value, status)));
     }
-    let parsed: DeviceCodeResponse = serde_json::from_value(value)
-        .map_err(|_| AuthError::Protocol("device code response is missing required fields".to_owned()))?;
+    let parsed: DeviceCodeResponse = serde_json::from_value(value).map_err(|_| {
+        AuthError::Protocol("device code response is missing required fields".to_owned())
+    })?;
     Ok(DeviceCodeRequest {
         prompt: DeviceCodePrompt {
             verification_uri: parsed.verification_uri,
@@ -95,7 +96,9 @@ pub async fn poll_device_token(
             }
             Some("expired_token") => return Err(AuthError::DeviceCodeExpired),
             Some("authorization_declined") | Some("access_denied") => {
-                return Err(AuthError::Protocol("the authorization was declined".to_owned()));
+                return Err(AuthError::Protocol(
+                    "the authorization was declined".to_owned(),
+                ));
             }
             _ => return Err(AuthError::Protocol(http::describe_error(&value, status))),
         }
@@ -139,7 +142,10 @@ fn tokens_from(value: &Value) -> Result<MsTokens, AuthError> {
         .and_then(Value::as_str)
         .ok_or_else(|| AuthError::Protocol("token response is missing refresh_token".to_owned()))?
         .to_owned();
-    let expires_in = value.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+    let expires_in = value
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
     Ok(MsTokens {
         access_token,
         refresh_token,

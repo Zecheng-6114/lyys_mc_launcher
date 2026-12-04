@@ -51,7 +51,10 @@ pub struct InstallTask {
 
 /// 任务管理器向调用方上报的事件。
 pub enum TaskEvent {
-    Progress { id: u64, progress: InstallProgress },
+    Progress {
+        id: u64,
+        progress: InstallProgress,
+    },
     Done {
         id: u64,
         ok: bool,
@@ -218,7 +221,10 @@ fn run_task(
                     ));
                     (
                         true,
-                        tf("install.installed_only", &[("version", request.version.as_str())]),
+                        tf(
+                            "install.installed_only",
+                            &[("version", request.version.as_str())],
+                        ),
                         Some(result.version_id),
                     )
                 }

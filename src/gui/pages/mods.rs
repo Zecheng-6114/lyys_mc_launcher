@@ -7,15 +7,13 @@ use eframe::egui;
 use mc_launcher_core::loader::LoaderKind;
 
 use crate::core::config;
-use crate::core::instance::{self, InstanceLayout};
 use crate::core::i18n::{t, tf};
+use crate::core::instance::{self, InstanceLayout};
 use crate::core::logging;
 use crate::core::modpack::{self, InstallOptions, PackProgress};
 use crate::core::modrinth::{self, ModSearchHit, ModSearchRequest, ProjectType};
-use crate::gui::app::{
-    App, InstalledInstance, MOD_MANIFEST_FILE, Message, ModAction, ModRecord,
-};
-use crate::gui::components::buttons::{mod_result, ModResultArgs};
+use crate::gui::app::{App, InstalledInstance, MOD_MANIFEST_FILE, Message, ModAction, ModRecord};
+use crate::gui::components::buttons::{ModResultArgs, mod_result};
 
 impl App {
     pub(crate) fn mods_page(&mut self, ui: &mut egui::Ui) {
@@ -60,10 +58,7 @@ impl App {
                         .selectable_value(&mut self.mod_kind, kind, content_label(kind))
                         .changed()
                     {
-                        logging::info(&format!(
-                            "content: switched type to {}",
-                            kind.facet()
-                        ));
+                        logging::info(&format!("content: switched type to {}", kind.facet()));
                         self.mod_page = 1;
                         self.mod_results.clear();
                         self.mod_total = 0;
@@ -88,8 +83,8 @@ impl App {
                     .hint_text(t("content.query_hint"))
                     .desired_width(220.0),
             );
-            let submitted = response.lost_focus()
-                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let submitted =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui
                 .add_enabled(!self.mod_searching, egui::Button::new(t("common.search")))
                 .clicked()
@@ -191,8 +186,7 @@ impl App {
                     let label = instance_option_label(instance);
                     if ui
                         .selectable_label(
-                            self.mod_instance_id.as_deref()
-                                == Some(instance.id.as_str()),
+                            self.mod_instance_id.as_deref() == Some(instance.id.as_str()),
                             label,
                         )
                         .clicked()
@@ -255,8 +249,8 @@ impl App {
                 "content.target",
                 &[("dir", target.as_str()), ("suffix", isolated_suffix)],
             ))
-                .weak()
-                .small(),
+            .weak()
+            .small(),
         );
     }
 
@@ -341,11 +335,7 @@ impl App {
                     .small(),
             );
         } else if !world_ready {
-            ui.label(
-                egui::RichText::new(t("content.pick_world"))
-                    .weak()
-                    .small(),
-            );
+            ui.label(egui::RichText::new(t("content.pick_world")).weak().small());
         } else if !filters_ready {
             let hint = if needs_loader {
                 t("content.need_version_loader")
@@ -424,14 +414,17 @@ impl App {
                 logging::info(&format!(
                     "content: install requested for {project_id} (type={}, game_version={}, loader={})",
                     self.mod_kind.facet(),
-                    if game_version.is_empty() { "-" } else { game_version.as_str() },
+                    if game_version.is_empty() {
+                        "-"
+                    } else {
+                        game_version.as_str()
+                    },
                     loader.as_deref().unwrap_or("-")
                 ));
                 self.start_mod_install(project_id, game_version, loader, self.mod_kind, ctx);
             }
             ModAction::Reinstall | ModAction::Update => {
-                let Some((game_version, loader)) = self.mod_reinstall_params(key.as_deref())
-                else {
+                let Some((game_version, loader)) = self.mod_reinstall_params(key.as_deref()) else {
                     return;
                 };
                 let label = if action == ModAction::Update {
@@ -442,7 +435,11 @@ impl App {
                 logging::info(&format!(
                     "content: {label} requested for {project_id} (type={}, game_version={}, loader={})",
                     self.mod_kind.facet(),
-                    if game_version.is_empty() { "-" } else { game_version.as_str() },
+                    if game_version.is_empty() {
+                        "-"
+                    } else {
+                        game_version.as_str()
+                    },
                     loader.as_deref().unwrap_or("-")
                 ));
                 self.start_mod_install(project_id, game_version, loader, self.mod_kind, ctx);
@@ -454,8 +451,7 @@ impl App {
     fn mod_install_params(&self) -> (String, Option<String>) {
         let game_version = self.mod_minecraft_version.trim().to_owned();
         let loader = if self.mod_kind == ProjectType::Mod || self.mod_kind == ProjectType::Modpack {
-            self.mod_loader
-                .map(|loader| loader_slug(loader).to_owned())
+            self.mod_loader.map(|loader| loader_slug(loader).to_owned())
         } else {
             None
         };
@@ -501,7 +497,10 @@ impl App {
             }
             let page = self.mod_page.to_string();
             let pages = total_pages.to_string();
-            ui.label(tf("content.page", &[("page", page.as_str()), ("pages", pages.as_str())]));
+            ui.label(tf(
+                "content.page",
+                &[("page", page.as_str()), ("pages", pages.as_str())],
+            ));
             if ui
                 .add_enabled(
                     self.mod_page < total_pages && !self.mod_searching,
@@ -616,7 +615,10 @@ impl App {
     fn import_legacy_manifest(&mut self, text: &str, dir: &Path, path: &Path) {
         let Ok(legacy) = serde_json::from_str::<HashMap<String, String>>(text) else {
             // 两种格式都解析失败说明清单损坏，记录下来便于排查
-            logging::error("content", &format!("failed to parse manifest: {}", path.display()));
+            logging::error(
+                "content",
+                &format!("failed to parse manifest: {}", path.display()),
+            );
             return;
         };
         for (key, filename) in legacy {
@@ -633,7 +635,12 @@ impl App {
     }
 
     /// Ask Modrinth whether any installed project has a newer compatible version.
-    pub(crate) fn start_update_check(&mut self, ctx: &egui::Context, dir: &Path, kind: ProjectType) {
+    pub(crate) fn start_update_check(
+        &mut self,
+        ctx: &egui::Context,
+        dir: &Path,
+        kind: ProjectType,
+    ) {
         self.mod_updates.clear();
         let jobs = self.update_check_jobs(kind);
         if jobs.is_empty() {
@@ -696,7 +703,10 @@ impl App {
                 logging::error("content", &error.to_string());
                 self.mod_error = Some(tf(
                     "error.content_remove",
-                    &[("name", record.filename.as_str()), ("error", error.to_string().as_str())],
+                    &[
+                        ("name", record.filename.as_str()),
+                        ("error", error.to_string().as_str()),
+                    ],
                 ))
             }
         }
@@ -706,13 +716,20 @@ impl App {
             let removed = removed.to_string();
             self.mod_notice = Some(tf(
                 "content.uninstalled",
-                &[("name", record.filename.as_str()), ("count", removed.as_str())],
+                &[
+                    ("name", record.filename.as_str()),
+                    ("count", removed.as_str()),
+                ],
             ));
         }
     }
 
     /// Remove auto-installed dependencies that are no longer required by another mod.
-    pub(crate) fn remove_unused_dependencies(&mut self, dependencies: &[String], dir: &Path) -> usize {
+    pub(crate) fn remove_unused_dependencies(
+        &mut self,
+        dependencies: &[String],
+        dir: &Path,
+    ) -> usize {
         let mut removed = 0usize;
         for key in dependencies {
             let Some(record) = self.installed_mods.get(key).cloned() else {
@@ -886,7 +903,11 @@ impl App {
             "content search: type={} query={:?} game_version={} loader={} page={page} offset={offset}",
             kind.facet(),
             query,
-            if minecraft_version.is_empty() { "-" } else { minecraft_version.as_str() },
+            if minecraft_version.is_empty() {
+                "-"
+            } else {
+                minecraft_version.as_str()
+            },
             loader.unwrap_or("-")
         ));
         let tx = self.tx.clone();
@@ -1008,8 +1029,7 @@ impl App {
             && self.mods_isolate()
             && self.mods_target_instance().is_none()
         {
-            self.mod_error =
-                Some(t("content.need_instance").to_owned());
+            self.mod_error = Some(t("content.need_instance").to_owned());
             return false;
         }
         true

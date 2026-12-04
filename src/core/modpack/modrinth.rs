@@ -8,7 +8,9 @@ pub fn parse(index: &Value) -> Result<PackManifest, ModpackError> {
     let game_version = index["dependencies"]["minecraft"]
         .as_str()
         .filter(|version| !version.trim().is_empty())
-        .ok_or_else(|| ModpackError::Parse("modrinth.index.json has no Minecraft version".to_owned()))?
+        .ok_or_else(|| {
+            ModpackError::Parse("modrinth.index.json has no Minecraft version".to_owned())
+        })?
         .to_owned();
     let loader = parse_loader(&index["dependencies"])?;
 
@@ -17,9 +19,7 @@ pub fn parse(index: &Value) -> Result<PackManifest, ModpackError> {
         let Some(path) = entry["path"].as_str() else {
             continue;
         };
-        let path = safe_relative(path)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let path = safe_relative(path)?.to_string_lossy().replace('\\', "/");
         let urls = entry["downloads"]
             .as_array()
             .into_iter()
@@ -60,7 +60,9 @@ pub fn parse(index: &Value) -> Result<PackManifest, ModpackError> {
     })
 }
 
-fn parse_loader(dependencies: &Value) -> Result<Option<mc_launcher_core::loader::common::LoaderSpec>, ModpackError> {
+fn parse_loader(
+    dependencies: &Value,
+) -> Result<Option<mc_launcher_core::loader::common::LoaderSpec>, ModpackError> {
     let mut found = None;
     for (key, kind) in [
         ("fabric-loader", "fabric"),
@@ -69,7 +71,9 @@ fn parse_loader(dependencies: &Value) -> Result<Option<mc_launcher_core::loader:
         ("neo-forge", "neoforge"),
         ("quilt-loader", "quilt"),
     ] {
-        let Some(version) = dependencies[key].as_str().filter(|version| !version.trim().is_empty())
+        let Some(version) = dependencies[key]
+            .as_str()
+            .filter(|version| !version.trim().is_empty())
         else {
             continue;
         };

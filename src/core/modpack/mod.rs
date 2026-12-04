@@ -21,9 +21,9 @@ use thiserror::Error;
 
 use mc_launcher_core::loader::common::{LoaderSpec, LoaderVersion};
 
+use super::i18n::{t, tf};
 use super::install;
 use super::logging;
-use super::i18n::{t, tf};
 
 /// 同时下载的文件数。
 const DOWNLOAD_CONCURRENCY: usize = 8;
@@ -268,7 +268,9 @@ pub async fn install_file(
     let detected = detect(path)?;
     let (manifest, mut timings) = load_manifest(path, &detected).await?;
     if manifest.game_version.trim().is_empty() {
-        return Err(ModpackError::Parse(t("modpack.error.no_version").to_owned()));
+        return Err(ModpackError::Parse(
+            t("modpack.error.no_version").to_owned(),
+        ));
     }
 
     let (version_id, minecraft_time, loader_time) =
@@ -372,10 +374,16 @@ async fn install_base_versions(
                 &mut progress,
             )
         })?;
-        Ok((installed.version_id, minecraft_time, loader_started.elapsed()))
+        Ok((
+            installed.version_id,
+            minecraft_time,
+            loader_started.elapsed(),
+        ))
     })
     .await??;
-    logging::info(&format!("modpack base install finished: version_id={version_id}"));
+    logging::info(&format!(
+        "modpack base install finished: version_id={version_id}"
+    ));
     Ok((version_id, minecraft_time, loader_time))
 }
 
@@ -558,8 +566,10 @@ async fn load_manifest(
 ) -> Result<(PackManifest, InstallTimings), ModpackError> {
     let manifest_started = Instant::now();
     let text = read_manifest_text(path, &detected.prefix, &detected.manifest_name)?;
-    let json: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|error| ModpackError::Parse(format!("failed to parse modpack manifest: {error}")))?;
+    let json: Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| {
+            ModpackError::Parse(format!("failed to parse modpack manifest: {error}"))
+        })?;
     let manifest_time = manifest_started.elapsed();
 
     let metadata_started = Instant::now();
@@ -587,10 +597,7 @@ async fn load_manifest(
     Ok((manifest, timings))
 }
 
-async fn parse_manifest(
-    json: &Value,
-    provider: Provider,
-) -> Result<PackManifest, ModpackError> {
+async fn parse_manifest(json: &Value, provider: Provider) -> Result<PackManifest, ModpackError> {
     match provider {
         Provider::Modrinth => modrinth::parse(json),
         Provider::CurseForge => curseforge::parse(json).await,
@@ -727,7 +734,12 @@ fn join_failure_text(
 
 /// 汇总多个文件的下载失败信息，只展示前 5 条避免错误过长。
 fn summarize_failures(failures: Vec<String>, total: usize) -> ModpackError {
-    let shown = failures.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+    let shown = failures
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
     let more = failures.len().saturating_sub(5);
     let suffix = if more > 0 {
         format!(" (+{more} more)")
@@ -953,9 +965,9 @@ async fn fetch_to_dest(
             }
         }
     }
-    Err(ModpackError::Download(
-        last_error.unwrap_or_else(|| format!("no download URL for {}", file.path)),
-    ))
+    Err(ModpackError::Download(last_error.unwrap_or_else(|| {
+        format!("no download URL for {}", file.path)
+    })))
 }
 
 /// 下载成功后把缓存复制到目标（有缓存时）并计入已完成文件数。
@@ -1032,19 +1044,17 @@ fn check_status(url: &str, status: reqwest::StatusCode) -> Result<(), FetchError
         return Ok(());
     }
     let message = format!("{url} returned {status}");
-    Err(if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        FetchError::Retry(message)
-    } else {
-        FetchError::Fatal(message)
-    })
+    Err(
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            FetchError::Retry(message)
+        } else {
+            FetchError::Fatal(message)
+        },
+    )
 }
 
 /// 响应声明的长度与整合包记录不一致时重试，避免写完才发现内容不对。
-fn check_content_length(
-    file: &PackFile,
-    url: &str,
-    length: Option<u64>,
-) -> Result<(), FetchError> {
+fn check_content_length(file: &PackFile, url: &str, length: Option<u64>) -> Result<(), FetchError> {
     if let (Some(expected), Some(length)) = (file.size, length)
         && length != expected
     {
@@ -1071,8 +1081,9 @@ async fn write_stream(
     file: &PackFile,
     tracker: &Tracker,
 ) -> Result<(), FetchError> {
-    let mut out = fs::File::create(part)
-        .map_err(|error| FetchError::Fatal(format!("failed to create {}: {error}", part.display())))?;
+    let mut out = fs::File::create(part).map_err(|error| {
+        FetchError::Fatal(format!("failed to create {}: {error}", part.display()))
+    })?;
     let mut sha1 = Sha1::new();
     let mut sha512 = Sha512::new();
     let mut written = 0u64;
@@ -1081,8 +1092,9 @@ async fn write_stream(
         .await
         .map_err(|error| FetchError::Retry(format!("{}: {error}", file.path)))?
     {
-        out.write_all(&chunk)
-            .map_err(|error| FetchError::Fatal(format!("failed to write {}: {error}", file.path)))?;
+        out.write_all(&chunk).map_err(|error| {
+            FetchError::Fatal(format!("failed to write {}: {error}", file.path))
+        })?;
         sha1.update(&chunk);
         sha512.update(&chunk);
         written += chunk.len() as u64;
@@ -1099,12 +1111,18 @@ async fn write_stream(
     if let Some(expected) = &file.sha1
         && !sha1_hex.eq_ignore_ascii_case(expected)
     {
-        return Err(FetchError::Fatal(format!("sha1 mismatch for {}", file.path)));
+        return Err(FetchError::Fatal(format!(
+            "sha1 mismatch for {}",
+            file.path
+        )));
     }
     if let Some(expected) = &file.sha512
         && !sha512_hex.eq_ignore_ascii_case(expected)
     {
-        return Err(FetchError::Fatal(format!("sha512 mismatch for {}", file.path)));
+        return Err(FetchError::Fatal(format!(
+            "sha512 mismatch for {}",
+            file.path
+        )));
     }
     if let Some(size) = file.size
         && written != size
@@ -1199,7 +1217,9 @@ fn human_bytes(bytes: u64) -> String {
 pub(crate) fn safe_relative(path: &str) -> Result<PathBuf, ModpackError> {
     let normalized = normalize_name(path);
     if normalized.trim().is_empty() {
-        return Err(ModpackError::Parse("modpack contains an empty path".to_owned()));
+        return Err(ModpackError::Parse(
+            "modpack contains an empty path".to_owned(),
+        ));
     }
     let mut relative = PathBuf::new();
     for component in Path::new(&normalized).components() {

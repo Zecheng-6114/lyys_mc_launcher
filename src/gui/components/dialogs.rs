@@ -9,11 +9,7 @@ impl App {
         let ctx = ui.ctx().clone();
         // 独立分组，和下方的搜索结果区分开
         ui.group(|ui| {
-            ui.label(
-                egui::RichText::new(t("modpack.file.hint"))
-                    .weak()
-                    .small(),
-            );
+            ui.label(egui::RichText::new(t("modpack.file.hint")).weak().small());
             ui.horizontal(|ui| {
                 ui.label(t("modpack.file.label"));
                 ui.add(
@@ -23,10 +19,7 @@ impl App {
                 );
             });
             if ui
-                .checkbox(
-                    &mut self.modpack_with_optional,
-                    t("modpack.file.optional"),
-                )
+                .checkbox(&mut self.modpack_with_optional, t("modpack.file.optional"))
                 .changed()
             {
                 logging::info(&format!(

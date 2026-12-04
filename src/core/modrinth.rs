@@ -37,15 +37,15 @@ impl ModrinthError {
     /// Localized text for the interface; `Display` stays the English diagnostic.
     pub fn message(&self) -> String {
         match self {
-            Self::ProjectNotFound(project) => {
-                tf("cli.error.project_not_found", &[("project", project.as_str())])
-            }
-            Self::NoCompatibleVersion(project) => {
-                tf("cli.error.no_compatible_version", &[("project", project.as_str())])
-            }
-            Self::NoFile(project) => {
-                tf("cli.error.no_file", &[("project", project.as_str())])
-            }
+            Self::ProjectNotFound(project) => tf(
+                "cli.error.project_not_found",
+                &[("project", project.as_str())],
+            ),
+            Self::NoCompatibleVersion(project) => tf(
+                "cli.error.no_compatible_version",
+                &[("project", project.as_str())],
+            ),
+            Self::NoFile(project) => tf("cli.error.no_file", &[("project", project.as_str())]),
             other => {
                 let detail = other.to_string();
                 tf("cli.error.modrinth", &[("error", detail.as_str())])
@@ -233,9 +233,14 @@ pub async fn search(request: ModSearchRequest<'_>) -> Result<ModSearchResult, Mo
         request.loader.unwrap_or(""),
         request.offset
     ));
-    let mut facets: Vec<Vec<String>> =
-        vec![vec![format!("project_type:{}", request.project_type.facet())]];
-    if let Some(game_version) = request.game_version.filter(|value| !value.trim().is_empty()) {
+    let mut facets: Vec<Vec<String>> = vec![vec![format!(
+        "project_type:{}",
+        request.project_type.facet()
+    )]];
+    if let Some(game_version) = request
+        .game_version
+        .filter(|value| !value.trim().is_empty())
+    {
         facets.push(vec![format!("versions:{game_version}")]);
     }
     if let Some(loader) = request.loader {
@@ -364,7 +369,10 @@ fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<(), ModrinthError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("file");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("file");
     let seq = CONTENT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!("{stem}.{}.{seq}.part", std::process::id()));
     std::fs::write(&temp, bytes)?;
@@ -420,10 +428,12 @@ async fn resolve_version(
             )),
         }
     }
-    Ok(fetch_versions(client, project_id, game_version, Some(loader))
-        .await?
-        .into_iter()
-        .next())
+    Ok(
+        fetch_versions(client, project_id, game_version, Some(loader))
+            .await?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// 取出版本的主文件；没有主文件标记时退回第一个，`None` 表示版本不含文件。
@@ -480,7 +490,10 @@ async fn install_project(
         }
         logging::error(
             "modrinth",
-            &format!("version {} of {project_id} has no downloadable file", version.id),
+            &format!(
+                "version {} of {project_id} has no downloadable file",
+                version.id
+            ),
         );
         return Err(ModrinthError::NoFile(project_id.to_owned()));
     };
@@ -563,14 +576,8 @@ pub async fn install_with_dependencies(
             break;
         }
 
-        let Some((mod_info, dependencies)) = install_project(
-            &scope,
-            &project_id,
-            auto,
-            pinned.as_deref(),
-            &mut *progress,
-        )
-        .await?
+        let Some((mod_info, dependencies)) =
+            install_project(&scope, &project_id, auto, pinned.as_deref(), &mut *progress).await?
         else {
             skipped.push(project_id);
             continue;
@@ -625,7 +632,10 @@ pub async fn install_content(
         None if files.is_empty() => {
             logging::error(
                 "modrinth",
-                &format!("version {} of {project} has no downloadable file", version.id),
+                &format!(
+                    "version {} of {project} has no downloadable file",
+                    version.id
+                ),
             );
             return Err(ModrinthError::NoFile(project.to_owned()));
         }
@@ -685,7 +695,10 @@ pub async fn download_primary_file(
         None if files.is_empty() => {
             logging::error(
                 "modrinth",
-                &format!("version {} of {project} has no downloadable file", version.id),
+                &format!(
+                    "version {} of {project} has no downloadable file",
+                    version.id
+                ),
             );
             return Err(ModrinthError::NoFile(project.to_owned()));
         }
@@ -700,7 +713,10 @@ pub async fn download_primary_file(
     if let Err(error) = &result {
         logging::error(
             "modrinth",
-            &format!("failed to download {project} version {}: {error}", version.id),
+            &format!(
+                "failed to download {project} version {}: {error}",
+                version.id
+            ),
         );
     }
     result
@@ -753,7 +769,10 @@ pub async fn cache_icon(icon_url: &str) -> Result<(), ModrinthError> {
         std::fs::create_dir_all(parent)?;
     }
     // 界面在写入过程中读到残缺文件会缓存解码失败，因此先写临时文件再原子改名。
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("icon");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("icon");
     let temp = path.with_file_name(format!("{stem}.{}.part", std::process::id()));
     std::fs::write(&temp, bytes)?;
     if let Err(error) = std::fs::rename(&temp, &path) {
@@ -800,7 +819,10 @@ async fn fetch_versions(
         logging::error("modrinth", &format!("project not found: {project}"));
         return Err(ModrinthError::ProjectNotFound(project.to_owned()));
     }
-    Ok(response.error_for_status()?.json::<Vec<ModVersion>>().await?)
+    Ok(response
+        .error_for_status()?
+        .json::<Vec<ModVersion>>()
+        .await?)
 }
 
 async fn fetch_version(

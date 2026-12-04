@@ -38,17 +38,20 @@ impl App {
         let ctx = ui.ctx().clone();
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(VIEW_PX, VIEW_PX), egui::Sense::drag());
-        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_black_alpha(40));
+        ui.painter()
+            .rect_filled(rect, 2.0, egui::Color32::from_black_alpha(40));
 
         self.map_handle_interaction(ui, &response, &ctx);
         self.map_paint_view(ui, rect);
 
-        ui.label(egui::RichText::new(tf(
-            "map.hint",
-            &[("size", self.map_size.to_string().as_str())],
-        ))
-        .weak()
-        .small());
+        ui.label(
+            egui::RichText::new(tf(
+                "map.hint",
+                &[("size", self.map_size.to_string().as_str())],
+            ))
+            .weak()
+            .small(),
+        );
         if let Some(error) = &self.map_error {
             ui.colored_label(ui.visuals().error_fg_color, error.as_str());
         }
@@ -112,10 +115,14 @@ impl App {
             let delta = self.map_drag_offset - self.map_offset_base;
             if delta != egui::Vec2::ZERO {
                 let blocks_per_px = self.map_size as f32 / VIEW_PX;
-                self.map_center.0 =
-                    self.map_center.0.saturating_sub((delta.x * blocks_per_px) as i32);
-                self.map_center.1 =
-                    self.map_center.1.saturating_add((delta.y * blocks_per_px) as i32);
+                self.map_center.0 = self
+                    .map_center
+                    .0
+                    .saturating_sub((delta.x * blocks_per_px) as i32);
+                self.map_center.1 = self
+                    .map_center
+                    .1
+                    .saturating_add((delta.y * blocks_per_px) as i32);
                 self.map_offset_base = self.map_drag_offset;
                 logging::info(&format!(
                     "worldmap: view center moved to ({}, {})",
@@ -307,10 +314,11 @@ impl App {
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         self.handle.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || world.render(center_x, center_z, blocks))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|rendered| rendered.map_err(|error| error.to_string()));
+            let result =
+                tokio::task::spawn_blocking(move || world.render(center_x, center_z, blocks))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|rendered| rendered.map_err(|error| error.to_string()));
             if tx.send(Message::MapRendered { seq, result }).is_err() {
                 // 渲染完成时界面已退出，接收通道关闭属于预期情况。
             }

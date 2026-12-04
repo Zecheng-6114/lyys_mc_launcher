@@ -6,7 +6,9 @@ use mc_launcher_core::loader::common::LoaderSpec;
 
 use crate::core::logging;
 
-use super::{ModpackError, PackFile, PackManifest, Provider, encode_path, loader_spec, safe_relative};
+use super::{
+    ModpackError, PackFile, PackManifest, Provider, encode_path, loader_spec, safe_relative,
+};
 
 pub fn parse(manifest: &Value) -> Result<PackManifest, ModpackError> {
     let (addon_version, loader) = parse_addons(manifest);
@@ -15,10 +17,16 @@ pub fn parse(manifest: &Value) -> Result<PackManifest, ModpackError> {
 
     Ok(PackManifest {
         provider: Provider::Server,
-        name: manifest["name"].as_str().unwrap_or("Server pack").to_owned(),
+        name: manifest["name"]
+            .as_str()
+            .unwrap_or("Server pack")
+            .to_owned(),
         version: manifest["version"].as_str().unwrap_or("unknown").to_owned(),
         author: manifest["author"].as_str().unwrap_or_default().to_owned(),
-        description: manifest["description"].as_str().unwrap_or_default().to_owned(),
+        description: manifest["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         game_version,
         loader,
         files: parse_files(manifest, &file_api)?,
@@ -95,7 +103,9 @@ fn parse_files(manifest: &Value, file_api: &str) -> Result<Vec<PackFile>, Modpac
         let path = relative.to_string_lossy().replace('\\', "/");
         files.push(PackFile {
             path: path.clone(),
-            size: entry["size"].as_u64().or_else(|| entry["fileSize"].as_u64()),
+            size: entry["size"]
+                .as_u64()
+                .or_else(|| entry["fileSize"].as_u64()),
             sha1: entry["hash"].as_str().map(str::to_owned),
             sha512: None,
             urls: vec![format!("{file_api}/overrides/{}", encode_path(&path))],
